@@ -30,4 +30,4 @@
 	name = Shubham Dutta
 	email = shubhamdutta86@protonmail.com
 [credential]
-	helper = cache
+	helper = store
