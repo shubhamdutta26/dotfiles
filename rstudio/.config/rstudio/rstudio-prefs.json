@@ -1,0 +1,17 @@
+{
+    "save_workspace": "never",
+    "load_workspace": false,
+    "initial_working_directory": "~/Documents",
+    "rainbow_parentheses": true,
+    "cran_mirror": {
+        "name": "Custom",
+        "host": "Custom",
+        "url": "https://packagemanager.posit.co/cran/latest",
+        "secondary": "",
+        "country": "",
+        "changed": false
+    },
+    "pdf_previewer": "none",
+    "posix_terminal_shell": "bash",
+    "graphics_backend": "ragg"
+}
