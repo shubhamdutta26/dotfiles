@@ -39,3 +39,4 @@ o.bind("SUPER + SHIFT + A", "SSH to androidstuff", "foot -e ssh shubham@192.168.
 o.bind("SUPER + SHIFT + M", "WhatsApp", "omarchy-launch-webapp https://web.whatsapp.com")
 o.bind("SUPER + SHIFT + S", "Signal", "signal-desktop")
 o.bind("SUPER + SHIFT + R", "RStudio", "rstudio")
+o.bind("SUPER + SHIFT + G", "Counter-Strike 2", "steam steam://rungameid/730")
