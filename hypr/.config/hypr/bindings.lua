@@ -40,3 +40,4 @@ o.bind("SUPER + SHIFT + M", "WhatsApp", "omarchy-launch-webapp https://web.whats
 o.bind("SUPER + SHIFT + S", "Signal", "signal-desktop")
 o.bind("SUPER + SHIFT + R", "RStudio", "rstudio")
 o.bind("SUPER + SHIFT + G", "Counter-Strike 2", "steam steam://rungameid/730")
+o.bind("SUPER + SHIFT + Y", "Snapgene", "snapgene")
