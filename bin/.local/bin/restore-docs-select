@@ -35,8 +35,9 @@ LOCAL_DIR="$HOME/Documents/"
 # Only these folders (relative to ~/Documents / REMOTE_DIR) are synchronized.
 SYNC_PATHS=(
     "01_Personal/01_Personal-notes"
-    "02_Work/01_NHPRR/03_Squirrel-monkey/06_Squirrel-monkey_BACE1-TfR1-VHH"
     "02_Work/01_NHPRR/01_Marmosets/Marmoset_sCD8alpha"
+    "02_Work/01_NHPRR/03_Squirrel-monkey/06_Squirrel-monkey_BACE1-TfR1-VHH"
+    "02_Work/01_NHPRR/Yeast-Peptide-Library-Design"
     "05_Job-search/01_Job-applications"
 )
 
