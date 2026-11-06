@@ -13,5 +13,9 @@
     },
     "pdf_previewer": "none",
     "posix_terminal_shell": "bash",
-    "graphics_backend": "ragg"
+    "graphics_backend": "ragg",
+    "default_project_location": "~/Documents",
+    "new_proj_git_init": true,
+    "jobs_tab_visibility": "shown",
+    "rmd_viewer_type": "pane"
 }
