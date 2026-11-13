@@ -13,6 +13,7 @@ include "/usr/share/omarchy/default/xcompose"
 
 # Special keys
 <Multi_key> <m> <u> : "μ"
+<Multi_key> <g> <m> : "γ"
 <Multi_key> <d> <g> : "°"
 <Multi_key> <p> <m> : "±"
 <Multi_key> <x> <x> : "×"
