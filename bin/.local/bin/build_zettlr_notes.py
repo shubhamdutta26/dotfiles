@@ -16,9 +16,9 @@ import yaml
 
 # ======================== SETTINGS: EDIT THESE ========================
 NOTES_DIRECTORIES = [
-    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Antibody",
-    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Cell based assays",
-    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Chromatography",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Antibody",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Cell based assays",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Chromatography",
     Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Developability",
     #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental concepts",
     #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental protocols",
