@@ -17,5 +17,6 @@
     "default_project_location": "~/Documents",
     "new_proj_git_init": true,
     "jobs_tab_visibility": "shown",
-    "rmd_viewer_type": "pane"
+    "rmd_viewer_type": "pane",
+    "show_hidden_files": true
 }
