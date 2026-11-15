@@ -11,9 +11,15 @@ include "/usr/share/omarchy/default/xcompose"
 <Multi_key> <space> <p> : "+15085020586"
 <Multi_key> <space> <m> : "shubhamdutta26@protonmail.com"
 
-# Special keys
+# Greek characters
+<Multi_key> <a> <l> : "α"
+<Multi_key> <b> <t> : "β"
 <Multi_key> <m> <u> : "μ"
 <Multi_key> <g> <m> : "γ"
+<Multi_key> <k> <p> : "κ"
+<Multi_key> <l> <d> : "λ"
+
+# Math characters
 <Multi_key> <d> <g> : "°"
 <Multi_key> <p> <m> : "±"
 <Multi_key> <x> <x> : "×"
