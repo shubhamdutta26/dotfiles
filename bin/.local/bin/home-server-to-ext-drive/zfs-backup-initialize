@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Store this here: /usr/local/sbin/
+set -Eeuo pipefail
+
+DISK="/dev/disk/by-id/ata-WDC_WD10JMVW-11AJGS4_WD-WXW1EB507ALR"
+EXPECTED_SERIAL="WD-WXW1EB507ALR"
+POOL="backuppool"
+PREFIX="zbak-"
+
+SOURCE_DATASETS=(
+  "mediapool"
+  "mediapool/archive"
+  "mediapool/pcbackups"
+  "mediapool/photos"
+  #"mediapool/vmbackups"
+)
+
+DEST_DATASETS=(
+  "backuppool/mediapool"
+  "backuppool/mediapool/archive"
+  "backuppool/mediapool/pcbackups"
+  "backuppool/mediapool/photos"
+  #"backuppool/mediapool/vmbackups"
+)
+
+fail() {
+  echo >&2
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+[[ $EUID -eq 0 ]] || fail "Run this script with sudo."
+[[ -b "$DISK" ]] || fail "External disk not found at $DISK"
+
+REAL_DISK="$(readlink -f "$DISK")"
+[[ "$(lsblk -dn -o TYPE "$REAL_DISK")" == "disk" ]] || fail "$DISK is not a whole disk."
+
+SERIAL="$(udevadm info --query=property --name="$REAL_DISK" | sed -n 's/^ID_SERIAL_SHORT=//p' | head -n1)"
+[[ "$SERIAL" == "$EXPECTED_SERIAL" ]] || fail "Serial mismatch. Expected $EXPECTED_SERIAL, found ${SERIAL:-unknown}."
+
+[[ "$(zpool list -H -o health mediapool 2>/dev/null)" == "ONLINE" ]] || fail "mediapool is not ONLINE."
+
+for ds in "${SOURCE_DATASETS[@]}"; do
+  zfs list -H "$ds" >/dev/null 2>&1 || fail "Missing source dataset: $ds"
+  [[ "$(zfs get -H -o value keystatus "$ds")" == "available" ]] || fail "Encryption key is not loaded for $ds"
+done
+
+if zpool list -H -o name 2>/dev/null | grep -Fxq "$POOL"; then
+  fail "$POOL is already imported. Export it and rerun only after verifying it is the external disk."
+fi
+
+if lsblk -nr -o MOUNTPOINT "$REAL_DISK" | grep -q '/'; then
+  fail "Something on $REAL_DISK is mounted. Unmount it before continuing."
+fi
+
+if zpool status -LP mediapool | grep -Eq "(^|[[:space:]])${REAL_DISK}([0-9]+|p[0-9]+)?([[:space:]]|$)"; then
+  fail "Safety check failed: the selected disk appears in mediapool."
+fi
+
+echo
+echo "THIS WILL PERMANENTLY ERASE THE FOLLOWING DISK:"
+lsblk -d -o NAME,SIZE,MODEL,SERIAL,TRAN "$REAL_DISK"
+echo
+echo "It will NOT back up mediapool/movies."
+read -r -p "Type ERASE-${EXPECTED_SERIAL} to continue: " answer
+[[ "$answer" == "ERASE-${EXPECTED_SERIAL}" ]] || fail "Confirmation did not match. Nothing was changed."
+
+echo
+echo "==> Clearing old ZFS labels and filesystem signatures"
+mapfile -t PARTITIONS < <(lsblk -lnpo NAME "$REAL_DISK" | tail -n +2)
+for part in "${PARTITIONS[@]}"; do
+  zpool labelclear -f "$part" >/dev/null 2>&1 || true
+  wipefs --all --force "$part" >/dev/null 2>&1 || true
+done
+zpool labelclear -f "$REAL_DISK" >/dev/null 2>&1 || true
+wipefs --all --force "$REAL_DISK" >/dev/null
+udevadm settle
+
+echo
+echo "==> Creating encrypted pool $POOL"
+echo "Choose a NEW passphrase for the external backup pool when prompted."
+zpool create -f \
+  -o ashift=12 \
+  -O encryption=aes-256-gcm \
+  -O keyformat=passphrase \
+  -O keylocation=prompt \
+  -O compression=lz4 \
+  -O atime=off \
+  -O mountpoint=none \
+  "$POOL" "$DISK"
+
+TAG="${PREFIX}$(date +%Y%m%d-%H%M%S)"
+SOURCE_SNAPS=()
+for ds in "${SOURCE_DATASETS[@]}"; do
+  SOURCE_SNAPS+=("${ds}@${TAG}")
+done
+
+echo
+echo "==> Creating the first source snapshots atomically: $TAG"
+zfs snapshot "${SOURCE_SNAPS[@]}"
+
+echo
+echo "==> Estimated full-send sizes"
+for snap in "${SOURCE_SNAPS[@]}"; do
+  zfs send -nPv "$snap"
+done
+
+echo
+echo "==> Sending the first full backup"
+for i in "${!SOURCE_DATASETS[@]}"; do
+  src="${SOURCE_DATASETS[$i]}"
+  dst="${DEST_DATASETS[$i]}"
+  echo
+  echo "--- $src -> $dst"
+  zfs send -v "${src}@${TAG}" | \
+    zfs receive -u \
+      -o mountpoint=none \
+      -o canmount=off \
+      -o readonly=on \
+      "$dst"
+done
+
+echo
+echo "==> Verifying received snapshot GUIDs"
+for i in "${!SOURCE_DATASETS[@]}"; do
+  src="${SOURCE_DATASETS[$i]}"
+  dst="${DEST_DATASETS[$i]}"
+  source_guid="$(zfs get -H -o value guid "${src}@${TAG}")"
+  dest_guid="$(zfs get -H -o value guid "${dst}@${TAG}")"
+  [[ "$source_guid" == "$dest_guid" ]] || fail "GUID verification failed for $src"
+done
+
+echo
+echo "==> First backup verified. Deleting the old source snapshots"
+DELETE_DATASETS=("${SOURCE_DATASETS[@]}")
+for ds in "${DELETE_DATASETS[@]}"; do
+  while IFS= read -r snap; do
+    [[ -n "$snap" ]] || continue
+    [[ "$snap" == "${ds}@${TAG}" ]] && continue
+    echo "Destroying $snap"
+    zfs destroy "$snap"
+  done < <(
+    zfs list -H -t snapshot -o name -s creation 2>/dev/null |
+      awk -F@ -v wanted="$ds" '$1 == wanted {print $0}'
+  )
+done
+
+echo
+echo "==> Final verification"
+zpool status "$POOL"
+zfs get -r -o name,property,value encryption,encryptionroot,keystatus,keyformat,keylocation "$POOL"
+zfs list -t snapshot -o name,used,creation -s creation -r mediapool "$POOL"
+
+echo
+echo "==> Exporting $POOL so the USB disk can be disconnected safely"
+zpool export "$POOL"
+
+echo
+echo "SUCCESS: first encrypted backup completed as snapshot $TAG"
+echo "The external pool is exported and may now be unplugged."
