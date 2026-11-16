@@ -1,273 +1,198 @@
 #!/usr/bin/env python3
-"""Merge selected Zettlr folders and create a Kindle-friendly EPUB."""
+"""Merge selected Zettlr Markdown folders and build one EPUB with Pandoc.
 
-from collections import defaultdict
-from datetime import date
+Requirements (Arch Linux): sudo pacman -S --needed python python-yaml pandoc-cli
+Run: python ~/build_zettlr_book.py
+Edit the SETTINGS section to choose directories and output details.
+"""
+
 from pathlib import Path
-import os
 import re
 import subprocess
 import sys
-from urllib.parse import unquote, urlparse
 
 import yaml
 
-# ======================== SETTINGS ========================
-ROOT = Path.home() / "Documents/01_Personal/01_Personal-notes"
-ASSETS = ROOT / "assets"
-FOLDERS = [
-    "Antibody",
-    "Cell based assays",
-    "Chromatography",
-    "Developability",
-    #"Experimental concepts",
-    "Experimental protocols",
-    "Developability",
-    #"Flow cytometry",
-    "Library screen",
-    "Readings",
-    "Recipes"
+
+# ======================== SETTINGS: EDIT THESE ========================
+NOTES_DIRECTORIES = [
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Antibody",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Cell based assays",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Chromatography",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Developability",
+    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental concepts",
+    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental protocols",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Developability",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Flow cytometry",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Library screen",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Readings",
+    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Recipes",
 ]
-OUTPUT = ROOT / "Export"
-BOOK_NAME = "all-notes"
-BOOK_TITLE = "My Notes Collection"
+
+OUTPUT_DIRECTORY = Path.home() / "Zettlr" / "Export"
+OUTPUT_BASENAME = "all-notes"   # -> all-notes.md and all-notes.epub
+BOOK_TITLE = "My Personal Notes"
 BOOK_AUTHOR = "Shubham Dutta"
 BOOK_LANGUAGE = "en-US"
-# ==========================================================
-
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+)$")
-WIKI = re.compile(r"!\[\[([^]\n]+)\]\]")
-HTML = re.compile(r'(<img\b[^>]*?\bsrc\s*=\s*)(["\'])(.*?)(\2)', re.I)
-REF_IMG = re.compile(r"!\[[^]\n]*\]\[([^]\n]+)\]")
-REF_DEF = re.compile(r"^( {0,3}\[([^]\n]+)\]:\s*)(<[^>]+>|(?:\\.|[^\s])+)(.*)$")
-IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff"}
+# =====================================================================
 
 
-def read_note(path):
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$")
+
+
+def read_note(path: Path) -> tuple[str, str]:
+    """Get YAML title and Markdown body; remove YAML front matter."""
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     if not lines or lines[0].strip() != "---":
-        raise ValueError(f"Missing YAML header: {path}")
-    stop = next((i for i in range(1, len(lines))
-                 if lines[i].strip() in ("---", "...")), None)
-    if stop is None:
-        raise ValueError(f"Unclosed YAML header: {path}")
-    meta = yaml.safe_load("\n".join(lines[1:stop]))
-    title = meta.get("title") if isinstance(meta, dict) else None
+        raise ValueError(f"Missing YAML front matter: {path}")
+
+    end = next(
+        (i for i in range(1, len(lines)) if lines[i].strip() in ("---", "...")),
+        None,
+    )
+    if end is None:
+        raise ValueError(f"Unclosed YAML front matter: {path}")
+
+    try:
+        metadata = yaml.safe_load("\n".join(lines[1:end]))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML front matter in {path}: {exc}") from exc
+
+    if not isinstance(metadata, dict):
+        raise ValueError(f"YAML front matter is not a mapping: {path}")
+
+    title = metadata.get("title")
     if not isinstance(title, str) or not title.strip():
-        raise ValueError(f"Missing YAML title: {path}")
-    return " ".join(title.split()), "\n".join(lines[stop + 1:]).strip()
+        raise ValueError(f"Missing or empty YAML 'title' field: {path}")
+
+    return " ".join(title.split()), "\n".join(lines[end + 1:]).strip()
 
 
-def image_catalog():
-    catalog = defaultdict(list)
-    for path in ASSETS.rglob("*"):
-        if path.is_file() and path.suffix.lower() in IMAGE_TYPES:
-            catalog[path.name].append(path.resolve())
-    return catalog
+def format_body(body: str, yaml_title: str) -> str:
+    """Shift ATX headings down two levels, without touching fenced code."""
+    result = []
+    fence_char = None
+    fence_size = 0
+    seen_content = False
 
-
-def resolve_image(raw, note, catalog):
-    raw = raw.strip().strip("<>").replace(r"\ ", " ")
-    parsed = urlparse(raw)
-    if parsed.scheme and parsed.scheme != "file":
-        return None, False  # Web/data URL: leave unchanged
-    raw = unquote(parsed.path if parsed.scheme == "file" else raw)
-    if not raw:
-        return None, True
-    relative = Path(raw).expanduser()
-    if relative.is_absolute():
-        return (relative.resolve() if relative.is_file() else None), True
-    for candidate in (note.parent / relative, ROOT / relative,
-                      ASSETS / relative, ASSETS / relative.name):
-        if candidate.is_file():
-            return candidate.resolve(), True
-    matches = catalog.get(relative.name, [])
-    if len(matches) == 1:
-        return matches[0], True
-    if len(matches) > 1:
-        print(f"Ambiguous asset '{raw}' in {note}", file=sys.stderr)
-    return None, True
-
-
-def fix_images(text, note, catalog, missing):
-    def path_for(raw):
-        path, local = resolve_image(raw, note, catalog)
-        if path:
-            return path.as_posix()
-        if local:
-            missing.add((str(note.relative_to(ROOT)), raw))
-        return None
-
-    def wiki_sub(match):
-        target = match.group(1).split("|", 1)[0].strip()
-        if Path(target).suffix.lower() not in IMAGE_TYPES:
-            return match.group(0)
-        new = path_for(target)
-        return f"![{Path(target).stem}](<{new}>)" if new else match.group(0)
-
-    def html_sub(match):
-        new = path_for(match.group(3))
-        return f"{match.group(1)}{match.group(2)}{new}{match.group(4)}" if new else match.group(0)
-
-    def inline_sub(line):
-        # Parse ![alt](path), including paths containing spaces or parentheses.
-        result, offset = [], 0
-        while True:
-            start = line.find("![", offset)
-            if start < 0:
-                return "".join(result) + line[offset:]
-            middle = line.find("](", start + 2)
-            if middle < 0:
-                return "".join(result) + line[offset:]
-            pos, depth, angle = middle + 2, 1, False
-            while pos < len(line) and depth:
-                char = line[pos]
-                if char == "\\":
-                    pos += 2
-                    continue
-                if char == "<":
-                    angle = True
-                elif char == ">":
-                    angle = False
-                elif not angle and char == "(":
-                    depth += 1
-                elif not angle and char == ")":
-                    depth -= 1
-                pos += 1
-            if depth:
-                return "".join(result) + line[offset:]
-            inside = line[middle + 2:pos - 1].strip()
-            if inside.startswith("<") and ">" in inside:
-                end = inside.index(">")
-                target, suffix = inside[1:end], inside[end + 1:]
-            else:
-                match = re.search(r"\s+(\"[^\"]*\"|'[^']*')\s*$", inside)
-                target = inside[:match.start()].strip() if match else inside
-                suffix = " " + match.group(1) if match else ""
-            new = path_for(target)
-            result.append(line[offset:start])
-            result.append(line[start:middle + 2] + f"<{new}>{suffix})"
-                          if new else line[start:pos])
-            offset = pos
-
-    used_refs = {m.group(1).strip().casefold() for m in REF_IMG.finditer(text)}
-    fence_char, fence_length = None, 0
-    output = []
-    for line in text.splitlines():
-        match = FENCE.match(line)
-        if match:
-            marker = match.group(1)
-            if fence_char is None:
-                fence_char, fence_length = marker[0], len(marker)
-            elif (marker[0] == fence_char and len(marker) >= fence_length
-                  and not match.group(2).strip()):
-                fence_char = None
-            output.append(line)
-            continue
+    for line in body.splitlines():
+        fence = FENCE_RE.match(line)
         if fence_char is not None:
-            output.append(line)
+            if fence and fence.group(1)[0] == fence_char:
+                if len(fence.group(1)) >= fence_size and not fence.group(2).strip():
+                    fence_char = None
+            result.append(line)
+            seen_content = True
             continue
-        line = WIKI.sub(wiki_sub, line)
-        line = HTML.sub(html_sub, line)
-        line = inline_sub(line)
-        ref = REF_DEF.match(line)
-        if ref and ref.group(2).strip().casefold() in used_refs:
-            new = path_for(ref.group(3))
-            if new:
-                line = f"{ref.group(1)}<{new}>{ref.group(4)}"
-        output.append(line)
-    return "\n".join(output)
 
-
-def shift_headings(text, title):
-    result, first_content = [], True
-    fence_char, fence_length = None, 0
-    for line in text.splitlines():
-        fence = FENCE.match(line)
         if fence:
-            marker = fence.group(1)
-            if fence_char is None:
-                fence_char, fence_length = marker[0], len(marker)
-            elif (marker[0] == fence_char and len(marker) >= fence_length
-                  and not fence.group(2).strip()):
-                fence_char = None
-        elif fence_char is None:
-            match = HEADING.match(line)
-            if match:
-                level, value = len(match.group(1)), match.group(2)
-                if first_content and level == 1 and value.strip().casefold() == title.casefold():
-                    first_content = False
-                    continue
-                line = "#" * min(6, level + 2) + " " + value
+            fence_char = fence.group(1)[0]
+            fence_size = len(fence.group(1))
+            result.append(line)
+            seen_content = True
+            continue
+
+        match = HEADING_RE.match(line)
+        if match:
+            level = len(match.group(1))
+            content = match.group(2).strip()
+            plain_heading = re.sub(r"\s+#+\s*$", "", content).strip()
+
+            # Avoid a repeated opening '# Title' that duplicates YAML title.
+            if not seen_content and level == 1 and plain_heading.casefold() == yaml_title.casefold():
+                seen_content = True
+                continue
+
+            line = f"{'#' * min(level + 2, 6)} {content}"
+
         if line.strip():
-            first_content = False
+            seen_content = True
         result.append(line)
+
     return "\n".join(result).strip()
 
 
-def main():
-    global ROOT, ASSETS, OUTPUT
-    ROOT, ASSETS, OUTPUT = ROOT.expanduser().resolve(), ASSETS.expanduser().resolve(), OUTPUT.expanduser().resolve()
-    if not ROOT.is_dir() or not ASSETS.is_dir():
-        raise ValueError(f"Check your notes and assets directories: {ROOT}, {ASSETS}")
-    if not FOLDERS:
-        raise ValueError("Add at least one folder to FOLDERS")
+def build() -> None:
+    if not NOTES_DIRECTORIES:
+        raise ValueError("Add at least one directory to NOTES_DIRECTORIES.")
+    if not OUTPUT_BASENAME or Path(OUTPUT_BASENAME).name != OUTPUT_BASENAME:
+        raise ValueError("OUTPUT_BASENAME must be a simple filename without folders.")
 
-    catalog, seen, missing = image_catalog(), set(), set()
+    destination = OUTPUT_DIRECTORY.expanduser().resolve()
+    merged_md = destination / f"{OUTPUT_BASENAME}.md"
+    epub_file = destination / f"{OUTPUT_BASENAME}.epub"
+
+    seen = set()
     chapters = []
-    for folder_name in FOLDERS:
-        if Path(folder_name).is_absolute():
-            raise ValueError(f"Use a relative folder name: {folder_name}")
-        folder = (ROOT / folder_name).resolve()
-        if not folder.is_relative_to(ROOT) or not folder.is_dir():
-            raise ValueError(f"Folder does not exist under notes root: {folder_name}")
-        if folder.is_relative_to(ASSETS) or folder.is_relative_to(OUTPUT):
-            raise ValueError(f"Cannot export assets or output folder: {folder_name}")
+    for directory in NOTES_DIRECTORIES:
+        root = Path(directory).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError(f"Selected directory does not exist: {root}")
+
+        paths = sorted(
+            (p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".md"),
+            key=lambda p: p.relative_to(root).as_posix().casefold(),
+        )
+
         notes = []
-        for path in sorted(folder.rglob("*.md"), key=lambda p: str(p.relative_to(folder)).casefold()):
-            if path.resolve() in seen or path.resolve().is_relative_to(OUTPUT) or path.resolve().is_relative_to(ASSETS):
+        for path in paths:
+            canonical = path.resolve()
+            if canonical == merged_md or canonical in seen:
                 continue
-            seen.add(path.resolve())
+            seen.add(canonical)
             title, body = read_note(path)
-            body = fix_images(body, path, catalog, missing)
-            notes.append((title, shift_headings(body, title)))
+            notes.append((title, format_body(body, title)))
+
         if notes:
-            chapters.append((folder.name, notes))
+            chapters.append((root.name, notes))
+        else:
+            print(f"No new Markdown notes found in: {root}")
 
     if not chapters:
-        raise ValueError("No Markdown notes found in selected folders")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    name = f"{date.today():%Y-%m-%d}_{BOOK_NAME}"
-    md, epub = OUTPUT / f"{name}.md", OUTPUT / f"{name}.epub"
-    with md.open("w", encoding="utf-8") as file:
+        raise ValueError("No Markdown notes found in the selected directories.")
+
+    destination.mkdir(parents=True, exist_ok=True)
+    with merged_md.open("w", encoding="utf-8") as out:
         for chapter, notes in chapters:
-            file.write(f"# {chapter}\n\n")
+            out.write(f"# {chapter}\n\n")
+            print(f"Chapter: {chapter} ({len(notes)} notes)")
             for title, body in notes:
-                file.write(f"## {title}\n\n{body}\n\n")
-            print(f"{chapter}: {len(notes)} notes")
-    print(f"Merged Markdown: {md}")
+                out.write(f"## {title}\n\n")
+                if body:
+                    out.write(f"{body}\n\n")
 
-    if missing:
-        for file, image in sorted(missing):
-            print(f"Missing image: {file} -> {image}", file=sys.stderr)
-        raise ValueError("Fix missing images before exporting EPUB")
+    print(f"\nMerged {sum(len(notes) for _, notes in chapters)} notes into {merged_md}")
 
-    search_path = os.pathsep.join(map(str, (ASSETS, ROOT, OUTPUT)))
-    subprocess.run([
-        "pandoc", str(md), "--from=markdown-yaml_metadata_block",
-        "--to=epub3", "--standalone", "--toc", "--toc-depth=2",
-        "--split-level=2", f"--resource-path={search_path}",
+    command = [
+        "pandoc", str(merged_md),
+        "--from=markdown-yaml_metadata_block",
+        "--to=epub3",
+        "--standalone",
+        "--toc",
+        "--toc-depth=2",
+        "--split-level=2",
         "--metadata", f"title={BOOK_TITLE}",
         "--metadata", f"author={BOOK_AUTHOR}",
         "--metadata", f"lang={BOOK_LANGUAGE}",
-        "-o", str(epub),
-    ], check=True)
-    print(f"EPUB: {epub}")
+        "-o", str(epub_file),
+    ]
+    # Intentionally no --number-sections: headings have no numbering.
+    try:
+        subprocess.run(command, check=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("Pandoc was not found. Install it: sudo pacman -S pandoc-cli") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"EPUB conversion failed, but the merged Markdown is saved at {merged_md}"
+        ) from exc
+
+    print(f"EPUB created: {epub_file}")
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"ERROR: {error}")
+        build()
+    except (OSError, UnicodeError, ValueError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
