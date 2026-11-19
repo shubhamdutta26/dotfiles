@@ -9,4 +9,4 @@ yay -S r cmake gcc-fortran stow rstudio-desktop-bin quarto-cli-bin zettlr pika-b
 pacman -S texlive-xetex texlive-fontsrecommended texlive-latexrecommended texlive-latexextra texlive-plaingeneric
 quarto install tinytex
 
-omarchy plugin add https://github.com/pjgeutjens/omarchy-clockwork.git --enable
+omarchy bar set omarchy.weather unit metric
