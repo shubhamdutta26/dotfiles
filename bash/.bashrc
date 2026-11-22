@@ -35,4 +35,4 @@ nvim() {
     fi
 }
 
-eval $(keychain --eval ~/.ssh/id_ed25519)
+eval $(keychain --quiet --eval ~/.ssh/id_ed25519)
