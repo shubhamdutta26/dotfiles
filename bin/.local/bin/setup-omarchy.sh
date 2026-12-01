@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
@@ -11,14 +10,26 @@ if (( EUID == 0 )); then
     exit 1
 fi
 
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
 
-sudo -v
-while sleep 60; do sudo -n -v || exit; done &
-SUDO_PID=$!
+CHECK_ONLY=false
+case "${1:-}" in
+    --check) CHECK_ONLY=true ;;
+    ""|--skip-update) ;; # This script does not run a system update.
+    *) echo "Usage: $0 [--check|--skip-update]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then
+    echo "Usage: $0 [--check|--skip-update]" >&2
+    exit 2
+fi
 
-trap 'kill "$SUDO_PID" 2>/dev/null || true' EXIT
+if [[ $CHECK_ONLY == false ]]; then
+    sudo -v
+    while sleep 60; do sudo -n -v || exit; done &
+    SUDO_PID=$!
+    trap 'kill "$SUDO_PID" 2>/dev/null || true' EXIT
+fi
 trap 'echo "Setup failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # ==================================================
@@ -35,7 +46,11 @@ install_packages() {
         if installed "$pkg"; then
             echo "[SKIP] $pkg already installed"
         elif pacman -Si "$pkg" >/dev/null 2>&1; then
-            sudo pacman -S --needed --noconfirm "$pkg"
+            if [[ $CHECK_ONLY == true ]]; then
+                echo "[AVAILABLE] $pkg (configured repository)"
+            else
+                sudo pacman -S --needed --noconfirm "$pkg"
+            fi
         else
             echo "[ERROR] $pkg not found in configured repositories" >&2
             return 1
@@ -48,11 +63,18 @@ install_aur_packages() {
     for pkg in "$@"; do
         if installed "$pkg"; then
             echo "[SKIP] $pkg already installed"
+        elif yay -Si "$pkg" >/dev/null 2>&1; then
+            if [[ $CHECK_ONLY == true ]]; then
+                echo "[AVAILABLE] $pkg (yay)"
+            else
+                yay -S --needed --noconfirm \
+                    --answerclean None \
+                    --answerdiff None \
+                    --answeredit None "$pkg"
+            fi
         else
-            yay -S --needed --noconfirm \
-                --answerclean None \
-                --answerdiff None \
-                --answeredit None "$pkg"
+            echo "[ERROR] $pkg not found in configured repositories or AUR" >&2
+            return 1
         fi
     done
 }
@@ -63,7 +85,7 @@ install_aur_packages() {
 
 install_packages \
     base-devel git github-cli stow cmake ninja gcc-fortran \
-    clang llvm lldb pkgconf openssl rustup gtk4 webkitgtk-6.0 \
+    clang llvm lldb pkgconf openssl gnupg openssh gtk4 webkitgtk-6.0 \
     python python-pip python-pipx nodejs npm jq gawk pacman-contrib
 
 # ==================================================
@@ -108,7 +130,6 @@ install_aur_packages \
     quarto-cli-bin \
     zotero-bin \
     bibata-cursor-theme-bin \
-    snapgene \
     omarchy-flux
 
 # ==================================================
@@ -123,57 +144,23 @@ install_packages \
 if installed maplemono-nf || \
    installed ttf-maplemono-nf || \
    installed ttf-maplemono-nf-unhinted || \
-   fc-list : family | grep -i 'Maple Mono NF' >/dev/null; then
+   { command -v fc-list >/dev/null &&
+     fc-list : family | grep -i 'Maple Mono NF' >/dev/null; }; then
 
     echo '[SKIP] Maple Mono NF already installed'
 else
-    install_aur_packages ttf-maplemono-nf-unhinted
+    install_aur_packages maplemono-nf
+fi
+
+if [[ $CHECK_ONLY == true ]]; then
+    echo 'Package availability checks passed. No packages installed.'
+    exit 0
 fi
 
 fc-cache -f
 
 # ==================================================
-# 8. Rust toolchain and components
-# ==================================================
-
-if ! rustup toolchain list | grep -E '^stable-' >/dev/null; then
-    rustup toolchain install stable
-fi
-
-rustup default stable
-
-for component in rustfmt clippy rust-analyzer rust-src; do
-    if rustup component list --installed --toolchain stable |
-        grep -E "^${component}(-|$)" >/dev/null; then
-
-        echo "[SKIP] $component already installed"
-    else
-        rustup component add --toolchain stable "$component"
-    fi
-done
-
-for pkg in \
-    cargo-watch \
-    cargo-edit \
-    cargo-nextest \
-    cargo-audit \
-    cargo-outdated \
-    cargo-expand \
-    cargo-deb \
-    cargo-generate; do
-
-    if cargo +stable install --list |
-        grep -F "$pkg v" |
-        grep -E "^${pkg} v" >/dev/null; then
-
-        echo "[SKIP] $pkg already installed"
-    else
-        cargo +stable install --locked "$pkg"
-    fi
-done
-
-# ==================================================
-# 9. Disable or remove unwanted Omarchy plugins
+# 8. Disable or remove unwanted Omarchy plugins
 # ==================================================
 
 PLUGIN_LIST="$(omarchy plugin list --json)"
@@ -197,7 +184,7 @@ else
 fi
 
 # ==================================================
-# 10. Omarchy Cleaner
+# 9. Omarchy Cleaner
 # ==================================================
 
 # Install and enable only if not already installed.
@@ -226,7 +213,7 @@ else
 fi
 
 # ==================================================
-# 11. Metric preferences
+# 10. Metric preferences
 # ==================================================
 
 # Set metric units without changing the display language.
@@ -244,21 +231,22 @@ fi
 sudo localectl set-locale LC_MEASUREMENT=en_GB.UTF-8
 
 # ==================================================
-# 12. Completion
+# 11. Completion
 # ==================================================
 
 # No application authentication, service activation,
 # or Flux setup.
 #
-# R packages are installed separately by setup-r.R.
+# R packages and Rust tools are installed separately.
 
 printf '\nInstallation completed successfully.\n'
 
 printf '%s\n' 'Manual steps (when ready):' \
     '  Rscript setup-r.R' \
+    '  bash setup-rust.sh (optional)' \
     '  gh auth login' \
     '  sudo systemctl enable --now tailscaled.service' \
     '  sudo tailscale up' \
     '  flux-cli setup' \
     '  Sign in to Proton VPN.' \
-    '  Link Signal, sign in to Zotero, and activate SnapGene.'
+    '  Link Signal and sign in to Zotero.'
