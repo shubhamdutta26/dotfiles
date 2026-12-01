@@ -1,5 +1,10 @@
+
 #!/usr/bin/env bash
 set -Eeuo pipefail
+
+# ==================================================
+# 1. Configuration
+# ==================================================
 
 if (( EUID == 0 )); then
     echo 'Run as your regular user, not root.' >&2
@@ -17,7 +22,7 @@ trap 'kill "$SUDO_PID" 2>/dev/null || true' EXIT
 trap 'echo "Setup failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # ==================================================
-# 1. Helper functions
+# 2. Helper functions
 # ==================================================
 
 installed() {
@@ -53,18 +58,6 @@ install_aur_packages() {
 }
 
 # ==================================================
-# 2. Brave browser
-# ==================================================
-
-# Package only; no browser setup.
-
-if installed brave-bin || installed brave || command -v brave >/dev/null || command -v brave-browser >/dev/null; then
-    echo '[SKIP] Brave already installed'
-else
-    install_aur_packages brave-bin
-fi
-
-# ==================================================
 # 3. Development tools
 # ==================================================
 
@@ -87,7 +80,13 @@ install_packages \
 # ==================================================
 
 install_packages \
-    zettlr pika-backup signal-desktop tailscale typst pandoc-cli
+    zettlr \
+    pika-backup \
+    signal-desktop \
+    tailscale \
+    proton-vpn-gtk-app \
+    typst \
+    pandoc-cli
 
 install_packages \
     texlive-xetex \
@@ -96,24 +95,36 @@ install_packages \
     texlive-latexextra \
     texlive-plaingeneric
 
-# TinyTeX intentionally omitted: system TeX Live is installed.
+# TinyTeX intentionally omitted.
+# System TeX Live is installed instead.
 
 # ==================================================
 # 6. AUR applications
 # ==================================================
 
 install_aur_packages \
-    brave-debloater rstudio-desktop-bin quarto-cli-bin zotero-bin \
-    bibata-cursor-theme-bin snapgene omarchy-flux
+    brave-debloater \
+    rstudio-desktop-bin \
+    quarto-cli-bin \
+    zotero-bin \
+    bibata-cursor-theme-bin \
+    snapgene \
+    omarchy-flux
 
 # ==================================================
 # 7. Fonts
 # ==================================================
 
 install_packages \
-    otf-libertinus otf-montserrat ttf-firacode-nerd
+    otf-libertinus \
+    otf-montserrat \
+    ttf-firacode-nerd
 
-if installed maplemono-nf || installed ttf-maplemono-nf || installed ttf-maplemono-nf-unhinted || fc-list : family | grep -i 'Maple Mono NF' >/dev/null; then
+if installed maplemono-nf || \
+   installed ttf-maplemono-nf || \
+   installed ttf-maplemono-nf-unhinted || \
+   fc-list : family | grep -i 'Maple Mono NF' >/dev/null; then
+
     echo '[SKIP] Maple Mono NF already installed'
 else
     install_aur_packages ttf-maplemono-nf-unhinted
@@ -132,15 +143,29 @@ fi
 rustup default stable
 
 for component in rustfmt clippy rust-analyzer rust-src; do
-    if rustup component list --installed --toolchain stable | grep -E "^${component}(-|$)" >/dev/null; then
+    if rustup component list --installed --toolchain stable |
+        grep -E "^${component}(-|$)" >/dev/null; then
+
         echo "[SKIP] $component already installed"
     else
         rustup component add --toolchain stable "$component"
     fi
 done
 
-for pkg in cargo-watch cargo-edit cargo-nextest cargo-audit cargo-outdated cargo-expand cargo-deb cargo-generate; do
-    if cargo +stable install --list | grep -F "$pkg v" | grep -E "^${pkg} v" >/dev/null; then
+for pkg in \
+    cargo-watch \
+    cargo-edit \
+    cargo-nextest \
+    cargo-audit \
+    cargo-outdated \
+    cargo-expand \
+    cargo-deb \
+    cargo-generate; do
+
+    if cargo +stable install --list |
+        grep -F "$pkg v" |
+        grep -E "^${pkg} v" >/dev/null; then
+
         echo "[SKIP] $pkg already installed"
     else
         cargo +stable install --locked "$pkg"
@@ -148,7 +173,31 @@ for pkg in cargo-watch cargo-edit cargo-nextest cargo-audit cargo-outdated cargo
 done
 
 # ==================================================
-# 9. Omarchy Cleaner
+# 9. Disable or remove unwanted Omarchy plugins
+# ==================================================
+
+PLUGIN_LIST="$(omarchy plugin list --json)"
+
+# Disable the built-in Omarchy Agents plugin.
+if jq -e '.. | objects | select(.id? == "omarchy.agents")' \
+    <<< "$PLUGIN_LIST" >/dev/null; then
+
+    omarchy plugin disable omarchy.agents
+else
+    echo '[SKIP] Omarchy Agents plugin not found'
+fi
+
+# Remove the Superwhisperer plugin.
+if jq -e '.. | objects | select(.id? == "superwhisperer.panel")' \
+    <<< "$PLUGIN_LIST" >/dev/null; then
+
+    omarchy plugin remove superwhisperer.panel --yes
+else
+    echo '[SKIP] Superwhisperer plugin not installed'
+fi
+
+# ==================================================
+# 10. Omarchy Cleaner
 # ==================================================
 
 # Install and enable only if not already installed.
@@ -159,7 +208,12 @@ PLUGIN_FOUND=false
 for manifest in "$CONFIG_DIR"/plugins/*/manifest.json; do
     [[ -f "$manifest" ]] || continue
 
-    if jq -e '(.id // "" | ascii_downcase | contains("omarchy-cleaner")) or (.name // "" | ascii_downcase == "omarchy cleaner")' "$manifest" >/dev/null 2>&1; then
+    if jq -e '
+        (.id // "" | ascii_downcase | contains("omarchy-cleaner"))
+        or
+        (.name // "" | ascii_downcase == "omarchy cleaner")
+    ' "$manifest" >/dev/null 2>&1; then
+
         PLUGIN_FOUND=true
         break
     fi
@@ -172,25 +226,30 @@ else
 fi
 
 # ==================================================
-# 10. Metric preferences
+# 11. Metric preferences
 # ==================================================
 
-# Without changing the display language.
+# Set metric units without changing the display language.
 
 omarchy bar set omarchy.weather unit metric
 
 if ! locale -a | grep -iE '^en_GB\.(utf8|utf-8)$' >/dev/null; then
-    sudo sed -i -E 's/^#[[:space:]]*(en_GB\.UTF-8[[:space:]]+UTF-8)[[:space:]]*$/\1/' /etc/locale.gen
+    sudo sed -i -E \
+        's/^#[[:space:]]*(en_GB\.UTF-8[[:space:]]+UTF-8)[[:space:]]*$/\1/' \
+        /etc/locale.gen
+
     sudo locale-gen
 fi
 
 sudo localectl set-locale LC_MEASUREMENT=en_GB.UTF-8
 
 # ==================================================
-# 11. Completion
+# 12. Completion
 # ==================================================
 
-# No application authentication, service activation, or Flux setup.
+# No application authentication, service activation,
+# or Flux setup.
+#
 # R packages are installed separately by setup-r.R.
 
 printf '\nInstallation completed successfully.\n'
@@ -201,4 +260,5 @@ printf '%s\n' 'Manual steps (when ready):' \
     '  sudo systemctl enable --now tailscaled.service' \
     '  sudo tailscale up' \
     '  flux-cli setup' \
+    '  Sign in to Proton VPN.' \
     '  Link Signal, sign in to Zotero, and activate SnapGene.'
