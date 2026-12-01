@@ -104,22 +104,22 @@ install_cran(cran_packages)
 # 6. Bioconductor packages
 # ==================================================
 
-bioc_packages <- c(
-  "msa"
-)
+# bioc_packages <- c(
+#   "msa"
+# )
 
-missing_bioc <- missing_packages(bioc_packages)
+# missing_bioc <- missing_packages(bioc_packages)
 
-if (length(missing_bioc)) {
-  BiocManager::install(
-    missing_bioc,
-    lib = user_lib,
-    ask = FALSE,
-    update = FALSE
-  )
-} else {
-  message("[SKIP] Bioconductor packages already installed")
-}
+# if (length(missing_bioc)) {
+#   BiocManager::install(
+#     missing_bioc,
+#     lib = user_lib,
+#     ask = FALSE,
+#     update = FALSE
+#   )
+# } else {
+#   message("[SKIP] Bioconductor packages already installed")
+# }
 
 # ==================================================
 # 7. GitHub packages
@@ -150,7 +150,7 @@ all_packages <- unique(c(
   "pak",
   "V8",
   cran_packages,
-  bioc_packages,
+  # bioc_packages,
   names(github_packages)
 ))
 
