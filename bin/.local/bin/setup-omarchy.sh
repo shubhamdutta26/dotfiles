@@ -86,7 +86,7 @@ install_aur_packages() {
 install_packages \
     base-devel git github-cli stow cmake ninja gcc-fortran \
     clang llvm lldb pkgconf openssl gnupg openssh gtk4 webkitgtk-6.0 \
-    python python-pip python-pipx nodejs npm jq gawk pacman-contrib
+    python python-pip python-pipx nodejs npm jq gawk pacman-contrib libsecret
 
 # ==================================================
 # 4. R and compiled package dependencies
@@ -213,7 +213,25 @@ else
 fi
 
 # ==================================================
-# 10. Metric preferences
+# 10. Home Assistant (HASS)
+# ==================================================
+
+# Install and enable the Home Assistant plugin.
+# Reuse the installed plugin on subsequent runs.
+
+PLUGIN_LIST="$(omarchy plugin list --json)"
+
+if jq -e '.. | objects | select(.id? == "hass")' \
+    <<< "$PLUGIN_LIST" >/dev/null; then
+
+    echo '[SKIP] Home Assistant plugin already installed'
+    omarchy plugin enable hass
+else
+    omarchy plugin add https://github.com/konradk/hass.git --enable --yes
+fi
+
+# ==================================================
+# 11. Metric preferences
 # ==================================================
 
 # Set metric units without changing the display language.
@@ -231,7 +249,7 @@ fi
 sudo localectl set-locale LC_MEASUREMENT=en_GB.UTF-8
 
 # ==================================================
-# 11. Completion
+# 12. Completion
 # ==================================================
 
 # No application authentication, service activation,
@@ -249,4 +267,5 @@ printf '%s\n' 'Manual steps (when ready):' \
     '  sudo tailscale up' \
     '  flux-cli setup' \
     '  Sign in to Proton VPN.' \
-    '  Link Signal and sign in to Zotero.'
+    '  Link Signal and sign in to Zotero.' \
+    '  Configure Home Assistant: omarchy-shell hass settings'
