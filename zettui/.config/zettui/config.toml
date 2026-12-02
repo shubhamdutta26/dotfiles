@@ -1,0 +1,165 @@
+# Zettui configuration — v0.8.6 daily-notes feature branch
+# Managed with GNU Stow: ~/dotfiles/zettui/.config/zettui/config.toml
+# (or $XDG_CONFIG_HOME/zettui/config.toml). Restart Zettui after edits.
+# Uncomment optional entries and adjust paths to your machine.
+# Run zettui --check-config to validate before starting the TUI.
+
+[workspace]
+# If omitted, the current working directory is used (or CLI NOTES_DIR).
+notes_dir = "~/Documents/01_Personal/01_Personal-notes"
+# Optional Zotero Better CSL JSON export; CLI --bibliography takes precedence.
+bibliography = "~/Zotero/references.json"
+# Defaults to the Zettui configuration directory's snippets folder.
+snippets_dir = "~/.config/zettui/snippets"
+# Relative paths resolve against the configuration directory; ~/ expands HOME.
+
+[daily_notes]
+# Unlike [workspace] paths, this directory is relative to the notes workspace.
+directory = "Daily"
+filename_format = "%Y-%m-%d" # .md is appended if absent.
+folder_format = "%Y/%m" # Use "" for a flat directory.
+template = "daily-note.md" # In snippets_dir; built-in fallback if absent.
+
+[appearance]
+# system reads native COSMIC/Omarchy colors, then terminal colors, then fixed fallback.
+# auto keeps the original light/dark preset behavior. CLI --theme overrides this.
+# Themes: system, terminal, auto, dark, light, nord, dracula, everforest, rose-pine, kanagawa,
+# solarized-dark, catppuccin-latte, rose-pine-dawn, gruvbox, tokyo-night, midnight.
+theme = "system"
+source = "auto" # auto | cosmic | omarchy | terminal (only used in system mode)
+live_reload = true # Re-read native desktop colors while running.
+ensure_contrast = true # Adjust low-contrast RGB text colors; overrides still win.
+light_theme = "catppuccin-latte"  # Fixed palette for light Auto/system fallback.
+dark_theme = "everforest"    # Fixed palette for dark Auto/system fallback.
+
+[layout]
+browser_width_percent = 20 # Allowed: 20–70; preferred Files width.
+outline_width_percent = 25 # Allowed: 15–50; preferred Outline width.
+show_files = true # While editing; Files is always available in browser mode.
+show_preview = true # In browser mode only.
+show_outline = false # Interactive outline of the open note; hidden in Zen.
+
+[buffers]
+show_tab_bar = true # Startup default; restored sessions can override it.
+
+[session]
+enabled = true # Store workspace state on clean exit, never unsaved note text.
+restore_on_startup = true
+restore_cursor = true # Restore cursor and viewport positions.
+restore_layout = true # Restore panel widths/visibility, tabs and hidden-folder preference.
+
+[browser]
+show_hidden_folders = false # F9 toggles dot-prefixed folders; .git stays hidden.
+
+[writing_goals]
+daily_words = 0 # Disabled; set to a positive word target, e.g. 1000.
+weekly_words = 0 # Disabled; Monday-start week, e.g. 5000.
+
+[statistics.sync]
+enabled = true # Opt-in; never share the live state file.
+directory = "~/.local/share/zettui-sync" # Create this folder first.
+import_on_startup = true
+export_on_exit = true # Also merges peers before publishing.
+
+[editor]
+line_numbers = true
+word_wrap = true # Visual wrapping only; never inserts line breaks.
+
+[markdown]
+syntax_highlighting = true # Master switch for editor and preview.
+highlight_code_blocks = true # Fenced code, including fence markers; not inline code.
+highlight_frontmatter = true # YAML frontmatter only.
+dim_delimiters = true # Mute inline formatting, links, fences and table separators.
+conceal_delimiters = true # Hide matched inline markers outside the active editor line.
+# Heading markers always use their heading color. Search/focus remain independent.
+
+[markdown.heading_colors]
+# Optional #RRGGBB overrides for each heading; omitted levels use adaptive colors.
+# Overrides apply to all themes, including automatic light/dark switching.
+# The following examples suit dark backgrounds; choose suitable contrast.
+# h1 = "#CBA6F7"
+# h2 = "#89B4FA"
+# h3 = "#94E2D5"
+# h4 = "#A6E3A1"
+# h5 = "#F9E2AF"
+# h6 = "#FAB387"
+
+[markdown.syntax_colors]
+# Optional #RRGGBB overrides; omitted entries inherit the active theme.
+# bold = "#F38BA8"
+# italic = "#A6E3A1"
+# strikethrough = "#A6ADC8"
+# highlight = "#F38BA8"
+# inline_code = "#CBA6F7"
+# link = "#89B4FA"
+# link_destination = "#CBA6F7"
+# wiki_link = "#89B4FA"
+# tag = "#A6E3A1"
+# citation = "#CBA6F7"
+# footnote = "#CBA6F7"
+# math = "#F38BA8"
+# comment = "#A6ADC8"
+# blockquote = "#A6ADC8"
+# list_marker = "#CBA6F7"
+# task_done = "#A6E3A1"
+# task_pending = "#F38BA8"
+# delimiter = "#A6ADC8"
+# horizontal_rule = "#A6ADC8"
+
+[markdown.yaml_colors]
+# Optional #RRGGBB overrides; omitted entries inherit the active theme.
+# key = "#89B4FA"
+# string = "#A6E3A1"
+# number = "#F38BA8"
+# boolean = "#CBA6F7"
+# null = "#CBA6F7"
+# comment = "#A6ADC8"
+# marker = "#F38BA8"
+# reference = "#CBA6F7"
+# delimiter = "#A6ADC8"
+
+[markdown.code_colors]
+# Optional #RRGGBB overrides; omitted entries inherit the active theme.
+# keyword = "#CBA6F7"
+# constant = "#CBA6F7"
+# function = "#89B4FA"
+# string = "#A6E3A1"
+# number = "#F38BA8"
+# comment = "#A6ADC8"
+# operator = "#CBA6F7"
+# delimiter = "#A6ADC8"
+
+[zen]
+enabled = false
+width = 80 # 20–240 columns, including the gutter if enabled.
+show_line_numbers = false
+show_status_bar = true
+show_title = true
+
+[focus]
+enabled = false
+mode = "paragraph" # line | paragraph | section
+dim_strength = 0.65 # Clamped to 0–0.85; 0 means no dimming.
+typewriter = false # Independent of focus; approximate logical-line centering.
+
+[colors]
+# Optional global palette overrides, all #RRGGBB. Omit to inherit the theme.
+# background = "#1E1E2E"
+# surface = "#313244"
+# foreground = "#CDD6F4"
+# muted = "#7F849C"
+# border = "#585B70"
+# accent = "#CBA6F7"
+# directory = "#89B4FA"
+# selected_bg = "#45475A"
+# selected_fg = "#CDD6F4"
+# warning = "#F9E2AF"
+# success = "#A6E3A1"
+
+# Optional Pandoc document export (:export or F8 → Export document or folder).
+[export]
+format = "pdf" # pdf, docx, html, epub, latex
+# output_dir = "~/Documents/Exports" # existing directory; default is beside source
+# csl = "~/Zotero/styles/american-medical-association.csl"
+# resource_dirs = ["~/Documents/Notes/assets"]
+# pdf_engine = "auto" # auto prefers Typst; or select an installed engine
