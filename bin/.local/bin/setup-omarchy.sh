@@ -85,8 +85,8 @@ install_aur_packages() {
 
 install_packages \
     base-devel git github-cli stow cmake ninja gcc-fortran \
-    clang llvm lldb pkgconf openssl gnupg openssh gtk4 webkitgtk-6.0 \
-    python python-pip python-pipx nodejs npm jq gawk pacman-contrib libsecret
+    clang llvm lldb pkgconf openssl gnupg openssh gtk3 gtk4 webkitgtk-6.0 webkit2gtk-4.1 \
+    python python-gobject python-pip python-pipx nodejs npm jq gawk pacman-contrib libsecret
 
 # ==================================================
 # 4. R and compiled package dependencies
