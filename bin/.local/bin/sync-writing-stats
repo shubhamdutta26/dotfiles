@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Manually hand off cumulative writing statistics between Zettlr and Zettui.
+Close both apps before running. Never add cumulative totals together.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+COMMON = ('wordCount', 'charCount', 'pomodoros')
+EXTRA = ('wordsDeleted', 'charactersDeleted')
+MAX = 2**64 - 1
+
+
+def xdg(name, default):
+    value = Path(os.environ.get(name) or default).expanduser()
+    return value if value.is_absolute() else Path(default)
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f'Duplicate JSON key: {key}')
+        obj[key] = value
+    return obj
+
+
+def read(path):
+    try:
+        with path.open(encoding='utf-8') as f:
+            return json.load(f, object_pairs_hook=unique_object,
+                             parse_constant=lambda s: (_ for _ in ()).throw(ValueError(f'Invalid JSON constant: {s}')))
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError(f'Broken symlink: {path}')
+        return None
+
+
+def validate(obj, path, extensions=False):
+    if obj is None:
+        return {k: {} for k in COMMON + (EXTRA if extensions else ())}
+    allowed = COMMON + (EXTRA if extensions else ())
+    if not isinstance(obj, dict) or set(obj) - set(allowed) or not {'wordCount', 'charCount'} <= set(obj):
+        raise ValueError(f'Unsupported statistics format: {path}')
+    result = {}
+    for field in allowed:
+        values = obj.get(field, {})
+        if not isinstance(values, dict):
+            raise ValueError(f'{path}: {field} must be an object')
+        if field != 'pomodoros':
+            for date, count in values.items():
+                if dt.date.fromisoformat(date).isoformat() != date:
+                    raise ValueError(f'{path}: invalid date {date}')
+                if type(count) is not int or not 0 <= count <= MAX:
+                    raise ValueError(f'{path}: invalid count in {field}/{date}')
+        result[field] = values
+    return result
+
+
+def atomic_write(path, obj):
+    # Write to the actual file, not the Stow symlink.
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(prefix='.stats-', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(obj, f, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def common(obj):
+    return {k: obj[k] for k in COMMON}
+
+
+def sync(args):
+    home = Path.home()
+    lr = args.zettlr or xdg('XDG_CONFIG_HOME', home / '.config') / 'Zettlr/stats.json'
+    ui = args.zettui or xdg('XDG_DATA_HOME', home / '.local/share') / 'zettui/stats.json'
+    state = args.state_dir or xdg('XDG_STATE_HOME', home / '.local/state') / 'zettui-zettlr-sync'
+    checkpoint = state / 'last-sync.json'
+    if lr.resolve() == ui.resolve() or (lr.exists() and ui.exists() and os.path.samefile(lr, ui)):
+        raise ValueError('The two statistics paths refer to the same file. Keep separate files.')
+    if checkpoint.resolve() in (lr.resolve(), ui.resolve()):
+        raise ValueError('Checkpoint must not be a statistics file.')
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / 'sync.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Match Zettui's advisory lock on the resolved statistics file.
+        target = ui.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(target) + '.lock').open('a') as ui_lock:
+            fcntl.flock(ui_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lr_raw, ui_raw, base_raw = read(lr), read(ui), read(checkpoint)
+            l = validate(lr_raw, lr)
+            u = validate(ui_raw, ui, extensions=True)
+            a, b = common(l), common(u)
+            base = None if base_raw is None else validate(base_raw, checkpoint)
+            if args.prefer:
+                chosen = a if args.prefer == 'zettlr' else b
+                if (lr_raw if args.prefer == 'zettlr' else ui_raw) is None:
+                    raise ValueError('The explicitly selected source file does not exist.')
+                reason = f'Explicit source: {args.prefer} (replaces shared totals in the other app)'
+            elif base is None:
+                if a == b:
+                    chosen, reason = a, 'Identical totals; initialize checkpoint'
+                else:
+                    raise ValueError('No sync checkpoint and totals differ. Choose the authoritative file with --prefer zettlr or --prefer zettui.')
+            else:
+                if lr_raw is None or ui_raw is None:
+                    raise ValueError('A statistics file is missing after initialization. Restore it or explicitly select the surviving source with --prefer.')
+                lc, uc = a != base, b != base
+                if lc and uc:
+                    raise ValueError('Both apps changed since the last sync. No files overwritten. Inspect both histories before choosing an authoritative source with --prefer.')
+                if lc:
+                    chosen, reason = a, 'Zettlr → Zettui'
+                elif uc:
+                    chosen, reason = b, 'Zettui → Zettlr'
+                else:
+                    chosen, reason = base, 'Already synchronized'
+            # Never send Zettui-only deletion maps to Zettlr. Preserve them in Zettui.
+            new_lr = chosen
+            new_ui = {**chosen, **{k: u[k] for k in EXTRA if u[k]}}
+            change_lr = lr_raw != new_lr
+            change_ui = ui_raw != new_ui
+            print(reason)
+            if args.dry_run:
+                print('Dry run: no statistics or checkpoint written.')
+                return
+            if change_lr or change_ui or base_raw != chosen:
+                backup = Path(tempfile.mkdtemp(prefix='sync-', dir=state))
+                # Back up all existing inputs, not only the file being updated.
+                for name, raw in [('zettlr', lr_raw), ('zettui', ui_raw), ('last-sync', base_raw)]:
+                    if raw is not None:
+                        atomic_write(backup / (name + '.json'), raw)
+                print(f'Backup: {backup}')
+                # Each file is atomic; checkpoint last. Interrupted runs fail safe
+                # if the next run detects an ambiguous change in both files.
+                if change_lr:
+                    atomic_write(lr, new_lr)
+                if change_ui:
+                    atomic_write(ui, new_ui)
+                atomic_write(checkpoint, chosen)
+            print(f'Synchronized: {sum(chosen["wordCount"].values()):,} words; '
+                  f'{sum(chosen["charCount"].values()):,} characters.')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--prefer', choices=['zettlr', 'zettui'], help='Explicitly replace the other app’s shared history; use for initialization or deliberate conflict resolution.')
+    p.add_argument('--dry-run', action='store_true', help='Show the decision without writing statistics or checkpoint.')
+    p.add_argument('--zettlr', type=Path, help='Override Zettlr stats.json path.')
+    p.add_argument('--zettui', type=Path, help='Override Zettui stats.json path.')
+    p.add_argument('--state-dir', type=Path, help='Override local checkpoint and backup directory.')
+    try:
+        sync(p.parse_args())
+    except (OSError, ValueError) as exc:
+        print(f'Sync stopped: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
