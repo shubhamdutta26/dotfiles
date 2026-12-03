@@ -108,7 +108,8 @@ install_packages \
     tailscale \
     proton-vpn-gtk-app \
     typst \
-    pandoc-cli
+    pandoc-cli \
+    parted dosfstools exfatprogs
 
 install_packages \
     texlive-xetex \
