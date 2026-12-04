@@ -20,5 +20,7 @@
     "rmd_viewer_type": "pane",
     "show_hidden_files": true,
     "vim_load_vimrc": true,
-    "editor_keybindings": "vim"
+    "editor_keybindings": "vim",
+    "show_margin": false,
+    "editor_theme": "Dracula"
 }
