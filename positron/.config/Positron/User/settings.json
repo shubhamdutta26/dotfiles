@@ -1,0 +1,33 @@
+{
+    "files.associations": {
+        "**/.posit/ai/providers.json": "jsonc",
+        "**/.posit/ai/auth/data.json": "jsonc",
+        "**/.posit/assistant/settings.json": "jsonc",
+        "renv.lock": "json"
+    }
+}
+
+{
+    "[quarto]": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "quarto.quarto",
+        "editor.wordWrap": "on",
+        "editor.guides.bracketPairs": "active",
+        "editor.language.brackets": [[":::", ":::"]],
+        "editor.language.colorizedBracketPairs": [[":::", ":::"]]
+    },
+    "editor.rulers": [80, { "color": "#b22222", "column": 120 }],
+    "files.watcherExclude": { "**/.quarto/**": true },
+    "search.exclude": { "**/.quarto": true, "**/_freeze": true }
+}
+
+{
+  "[r]": {
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "Posit.air-vscode"
+  },
+  "[quarto]": {
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "quarto.quarto"
+  }
+}
