@@ -22,5 +22,7 @@
     "vim_load_vimrc": true,
     "editor_keybindings": "vim",
     "show_margin": false,
-    "editor_theme": "Dracula"
+    "editor_theme": "Chrome",
+    "reformat_on_save": true,
+    "use_air_formatter": true
 }
