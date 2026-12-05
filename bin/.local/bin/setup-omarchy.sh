@@ -109,6 +109,7 @@ install_packages \
     proton-vpn-gtk-app \
     typst \
     pandoc-cli \
+    libreoffice-fresh\
     parted dosfstools exfatprogs
 
 install_packages \
@@ -140,7 +141,9 @@ install_aur_packages \
 install_packages \
     otf-libertinus \
     otf-montserrat \
-    ttf-firacode-nerd
+    ttf-firacode-nerd \
+    ttf-opensans \
+    ttf-ibm-plex
 
 if installed maplemono-nf || \
    installed ttf-maplemono-nf || \
