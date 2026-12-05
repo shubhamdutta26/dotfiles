@@ -110,6 +110,7 @@ install_packages \
     typst \
     pandoc-cli \
     libreoffice-fresh\
+    jre-openjdk \
     parted dosfstools exfatprogs
 
 install_packages \
