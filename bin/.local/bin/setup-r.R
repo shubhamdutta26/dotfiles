@@ -95,6 +95,7 @@ cran_packages <- c(
   "janitor",
   "quarto",
   "prismatic",
+  "pheatmap",
   "BiocManager"
 )
 
