@@ -37,3 +37,5 @@ nvim() {
 
 eval $(keychain --quiet --eval ~/.ssh/id_ed25519)
 export PATH="$HOME/.cargo/bin:$PATH"
+
+. "$HOME/.config/air/env.sh"
