@@ -1,0 +1,993 @@
+#!/usr/bin/env bash
+
+# SELECTIVE DOCUMENT SYNC - INTERACTIVE CROSS-PLATFORM EDITION
+# Backup: local Documents -> server; restore: server -> local Documents
+# Compatible with macOS Bash 3.2+ / Apple rsync and modern Linux Bash/rsync.
+#
+# SAFETY:
+#   - Only selected folder trees are mirrored; other files are excluded.
+#   - The source is never deleted; parent directory metadata may be synchronized.
+#   - Every operation begins with a dry run.
+#   - Live changes require explicit confirmation after a successful preview.
+#   - Replaced/deleted destination files are backed up by rsync as before.
+#   - The original backup and restore transfer engines run in isolated subshells.
+
+# -----------------------------------------------------------------------------
+# BOOTSTRAP: REQUIRE BASH
+# -----------------------------------------------------------------------------
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    printf '%s\n' 'Error: this script must be run with Bash, not sh.' >&2
+    printf '%s\n' 'Run it as:  bash ./sync-docs-select' >&2
+    exit 2
+fi
+
+if [ "${BASH_VERSINFO[0]}" -lt 3 ] || { [ "${BASH_VERSINFO[0]}" -eq 3 ] && [ "${BASH_VERSINFO[1]}" -lt 2 ]; }; then
+    printf 'Error: Bash 3.2 or newer is required. Current Bash: %s\n' "$BASH_VERSION" >&2
+    exit 2
+fi
+
+set -o pipefail
+
+# -----------------------------------------------------------------------------
+# CONFIGURATION
+# -----------------------------------------------------------------------------
+
+LOCAL_DIR="$HOME/Documents/"
+[ -n "${HOME:-}" ] || { printf 'Error: HOME is not set.\n' >&2; exit 2; }
+
+# Edit this list to add or remove available folders.
+AVAILABLE_PATHS=(
+    "01_Personal/01_Personal-notes"
+    "02_Work/01_NHPRR/01_Marmosets/Marmoset_sCD8alpha"
+    "02_Work/01_NHPRR/03_Squirrel-monkey/06_Squirrel-monkey_BACE1-TfR1-VHH"
+    "02_Work/01_NHPRR/Yeast-Peptide-Library-Design"
+    "02_Work/01_NHPRR/06_Miscellaneous/R24 Grant renewal data 2023"
+    "02_Work/01_NHPRR/06_Miscellaneous/Grant application"
+    "05_Job-search/01_Job-applications"
+    "05_Job-search/02_Job-presentations"
+    "05_Job-search/CV"
+)
+
+REMOTE_USER="shubham"
+REMOTE_HOST="192.168.1.2"
+REMOTE_DIR="/mediapool/archive/cloud-backup/"
+
+LOG_DIR="$HOME/.local/logs"
+EXCLUDE_FILE="$HOME/.config/sync_documents_excludes.txt"
+
+# Old/replaced remote files are saved under the remote user's home.
+REMOTE_BACKUP_SUBDIR=".sync-backups/documents"
+BACKUP_ROOT="$HOME/.restore-backups/documents"
+
+SSH_TIMEOUT=10
+
+DEFAULT_EXCLUDES=(
+    ".DS_Store"
+    "Thumbs.db"
+    "desktop.ini"
+    "Icon?"
+    "*.tmp"
+    "*.temp"
+    "*.swp"
+    "*.bak"
+    '~$*'
+    ".Trash*"
+    ".Trashes"
+    ".Rhistory"
+    "*.pyc"
+    ".git/"
+    ".svn/"
+    "node_modules/"
+    "__pycache__/"
+    ".cache/"
+    ".venv/"
+    ".quarto/"
+    ".Rproj.user/"
+)
+
+# -----------------------------------------------------------------------------
+# TERMINAL UI
+# Keep decorative separators inside a function. Never place a bare line of
+# dashes in executable code; Bash would try to run it as a command.
+# -----------------------------------------------------------------------------
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+    ESC="$(printf '\033')"
+    RESET="${ESC}[0m"
+    BOLD="${ESC}[1m"
+    DIM="${ESC}[2m"
+    RED="${ESC}[31m"
+    GREEN="${ESC}[32m"
+    YELLOW="${ESC}[33m"
+    BLUE="${ESC}[34m"
+    MAGENTA="${ESC}[35m"
+    CYAN="${ESC}[36m"
+else
+    RESET=""
+    BOLD=""
+    DIM=""
+    RED=""
+    GREEN=""
+    YELLOW=""
+    BLUE=""
+    MAGENTA=""
+    CYAN=""
+fi
+
+ui_rule() {
+    printf '%s%s%s\n' "$CYAN" '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' "$RESET"
+}
+
+ui_section() {
+    section_icon="◆"
+    case "$1" in
+        "Pre-flight checks") section_icon="🔍" ;;
+        "Rsync versions")    section_icon="⚙️ " ;;
+        "Recovery")          section_icon="🛟" ;;
+        "Rsync")             section_icon="📦" ;;
+        "Summary")           section_icon="📋" ;;
+    esac
+    printf '\n%s%s%s %s%s\n' "$BOLD" "$MAGENTA" "$section_icon" "$1" "$RESET"
+    ui_rule
+}
+
+ui_kv() {
+    printf '  %s%-12s%s %s%s%s\n' "$BOLD" "$1:" "$RESET" "$BLUE" "$2" "$RESET"
+}
+
+ui_ok() {
+    printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$1"
+}
+
+ui_warn() {
+    printf '  %s⚠%s  %s\n' "$YELLOW" "$RESET" "$1"
+}
+
+ui_fail_line() {
+    printf '  %s✗%s %s\n' "$RED" "$RESET" "$1" >&2
+}
+
+ui_success_box() {
+    printf '\n%s%s╔══════════════════════════════════════════════════════════════╗%s\n' "$BOLD" "$GREEN" "$RESET"
+    printf '%s%s║  ✓ %-58s║%s\n' "$BOLD" "$GREEN" "$1" "$RESET"
+    printf '%s%s║    %-58s║%s\n' "$BOLD" "$GREEN" "$2" "$RESET"
+    printf '%s%s╚══════════════════════════════════════════════════════════════╝%s\n' "$BOLD" "$GREEN" "$RESET"
+}
+
+ui_failure_box() {
+    printf '\n%s%s╔══════════════════════════════════════════════════════════════╗%s\n' "$BOLD" "$RED" "$RESET" >&2
+    printf '%s%s║  ✗ %-57s║%s\n' "$BOLD" "$RED" "$1" "$RESET" >&2
+    printf '%s%s║    %-59s║%s\n' "$BOLD" "$RED" "$2" "$RESET" >&2
+    printf '%s%s╚══════════════════════════════════════════════════════════════╝%s\n' "$BOLD" "$RED" "$RESET" >&2
+}
+
+bootstrap_fail() {
+    printf '\n%s%s✗ Error:%s %s\n\n' "$BOLD" "$RED" "$RESET" "$1" >&2
+    exit "${2:-1}"
+}
+
+# -----------------------------------------------------------------------------
+# SCRIPT INTEGRITY CHECKS
+# These run before SSH or rsync.
+# -----------------------------------------------------------------------------
+
+validate_script_integrity() {
+    script_path="$0"
+
+    command -v grep >/dev/null 2>&1 ||
+        bootstrap_fail "Self-check requires grep, but grep is not available." 2
+
+    # Full-file Bash syntax check catches truncation, broken quoting, malformed
+    # functions, and most accidental paste/edit damage.
+    if ! "${BASH:-bash}" -n "$script_path"; then
+        bootstrap_fail "Self-check failed: Bash syntax error in $script_path" 2
+    fi
+
+    # A bare line made only of dashes is valid shell syntax, so bash -n does not
+    # reject it. Detect it explicitly because it caused the earlier UI error.
+    bad_separator="$(LC_ALL=C grep -nE '^[[:space:]]*-{10,}[[:space:]]*$' "$script_path" 2>/dev/null || true)"
+    if [ -n "$bad_separator" ]; then
+        printf '%s\n' "$bad_separator" >&2
+        bootstrap_fail "Self-check failed: uncommented separator line detected." 2
+    fi
+
+    # CRLF line endings can produce confusing command-not-found failures on Unix.
+    carriage_return="$(printf '\r')"
+    if LC_ALL=C grep -q "$carriage_return" "$script_path" 2>/dev/null; then
+        bootstrap_fail "Self-check failed: CRLF line endings detected. Convert the script to Unix LF line endings." 2
+    fi
+
+    # Verify the terminal helper functions exist before any transfer can start.
+    for fn in ui_rule ui_section ui_kv ui_ok ui_warn; do
+        if ! type "$fn" >/dev/null 2>&1; then
+            bootstrap_fail "Self-check failed: required function '$fn' is not defined." 2
+        fi
+    done
+}
+
+validate_script_integrity
+
+fail() {
+    printf '\n%s%sError:%s %s\n\n' "$BOLD" "$RED" "$RESET" "$1" >&2
+    exit "${2:-1}"
+}
+
+run_backup() (
+    MODE="$1"
+    MIRROR=1
+    SOURCE_DIR="$LOCAL_DIR"
+
+    # -----------------------------------------------------------------------------
+    # NORMALIZE PATHS / RUN LOCATIONS
+    # -----------------------------------------------------------------------------
+
+    SOURCE_DIR="${SOURCE_DIR%/}/"
+    REMOTE_DIR="${REMOTE_DIR%/}/"
+    REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
+
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$"
+    LOG_FILE="$LOG_DIR/backup_documents_select_${RUN_STAMP}_${MODE}.log"
+
+    mkdir -p "$LOG_DIR" || fail "Could not create log directory: $LOG_DIR"
+
+    # -----------------------------------------------------------------------------
+    # BASIC SAFETY CHECKS
+    # -----------------------------------------------------------------------------
+
+    [ -n "${HOME:-}" ] || fail "HOME is not set."
+    [ "$SOURCE_DIR" != "/" ] || fail "Refusing to use / as the source."
+    [ "$SOURCE_DIR" != "$HOME/" ] || fail "Refusing to use your entire home directory as the source."
+    [ -d "$SOURCE_DIR" ] || fail "Local source does not exist: $SOURCE_DIR"
+    [ -r "$SOURCE_DIR" ] || fail "Local source is not readable: $SOURCE_DIR"
+    [ "$REMOTE_DIR" != "/" ] || fail "Refusing to use / as the remote destination."
+
+    # Refuse to run if a selected local source folder is missing. This prevents an
+    # accidental mirror deletion of that folder on the server.
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        case "$sync_path" in
+            /*|*"'"*) fail "Unsafe SYNC_PATHS entry: $sync_path" ;;
+        esac
+        [ -d "${SOURCE_DIR}${sync_path}" ] ||
+            fail "Selected local folder does not exist: ${SOURCE_DIR}${sync_path}"
+        [ -r "${SOURCE_DIR}${sync_path}" ] ||
+            fail "Selected local folder is not readable: ${SOURCE_DIR}${sync_path}"
+    done
+
+    # The SSH commands below use single-quoted remote paths. Reject a quote in a
+    # configured path rather than accidentally constructing an unsafe remote shell command.
+    case "$REMOTE_DIR" in
+        *"'"*) fail "REMOTE_DIR must not contain a single quote." ;;
+    esac
+    case "$REMOTE_BACKUP_SUBDIR" in
+        *"'"*) fail "REMOTE_BACKUP_SUBDIR must not contain a single quote." ;;
+    esac
+
+    # -----------------------------------------------------------------------------
+    # REQUIRED PROGRAMS
+    # -----------------------------------------------------------------------------
+
+    for cmd in ssh rsync tee awk grep date mkdir; do
+        command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is not installed or not in PATH."
+    done
+
+    # -----------------------------------------------------------------------------
+    # SSH OPTIONS
+    # -----------------------------------------------------------------------------
+
+    SSH_OPTS=(
+        -o BatchMode=yes
+        -o ConnectTimeout="$SSH_TIMEOUT"
+    )
+
+    # -----------------------------------------------------------------------------
+    # HEADER
+    # -----------------------------------------------------------------------------
+
+    printf '%s%s╔══════════════════════════════════════════════════════════════╗%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '%s%s║              📂  DOCUMENT BACKUP TO HOME SERVER              ║%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '%s%s╚══════════════════════════════════════════════════════════════╝%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '  %sLocal Documents  →  home server%s\n' "$DIM" "$RESET"
+
+    if [ "$MODE" = "dry-run" ]; then
+        printf '\n  %s%s[ DRY RUN MODE ]%s %sPreview only — nothing will be changed.%s\n' "$BOLD" "$YELLOW" "$RESET" "$DIM" "$RESET"
+    else
+        printf '\n  %s%s[ APPLY / LIVE ]%s %sReal mirror — remote-only files may be removed.%s\n' "$BOLD" "$GREEN" "$RESET" "$DIM" "$RESET"
+    fi
+
+    printf '\n'
+    ui_kv "Timestamp"   "$(date '+%Y-%m-%d %H:%M:%S')"
+    ui_kv "Source"      "$SOURCE_DIR"
+    ui_kv "Destination" "$REMOTE:$REMOTE_DIR"
+    ui_kv "Log"         "$LOG_FILE"
+    ui_kv "Shell"       "Bash $BASH_VERSION"
+    first_folder=1
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        if [ "$first_folder" -eq 1 ]; then
+            printf '  %s%-12s%s %s%s%s\n' "$BOLD" "Folders:" "$RESET" "$BLUE" "$sync_path" "$RESET"
+            first_folder=0
+        else
+            printf '  %s%-12s%s %s%s%s\n' "$BOLD" "" "$RESET" "$BLUE" "$sync_path" "$RESET"
+        fi
+    done
+    if [ -f "$EXCLUDE_FILE" ]; then
+        ui_kv "Excludes" "${#DEFAULT_EXCLUDES[@]} built-in + $EXCLUDE_FILE"
+    else
+        ui_kv "Excludes" "${#DEFAULT_EXCLUDES[@]} built-in patterns"
+    fi
+
+    ui_ok "Script integrity check"
+
+    # -----------------------------------------------------------------------------
+    # PRE-FLIGHT: SSH
+    # -----------------------------------------------------------------------------
+
+    ui_section "Pre-flight checks"
+    printf '  %sRunning safety and connectivity checks...%s\n' "$YELLOW" "$RESET"
+
+    SSH_ERROR="$(
+        ssh "${SSH_OPTS[@]}" "$REMOTE" "exit" 2>&1
+    )"
+    SSH_STATUS=$?
+
+    if [ "$SSH_STATUS" -ne 0 ]; then
+        ui_fail_line "SSH connection/authentication failed."
+    printf '\n' >&2
+        if [ -n "$SSH_ERROR" ]; then
+            printf '%s\n\n' "$SSH_ERROR" >&2
+        fi
+        printf 'Check loaded SSH keys with:\n\n    ssh-add -l\n\n' >&2
+        exit 1
+    fi
+    ui_ok "SSH authentication"
+
+    # -----------------------------------------------------------------------------
+    # RESOLVE REMOTE HOME / RECOVERY LOCATION
+    # -----------------------------------------------------------------------------
+
+    REMOTE_HOME="$(
+        ssh "${SSH_OPTS[@]}" \
+            "$REMOTE" \
+            'printf "__REMOTE_HOME__=%s\n" "$HOME"' |
+        awk -F= '/^__REMOTE_HOME__=/{sub(/^__REMOTE_HOME__=/, ""); print; exit}'
+    )"
+
+    [ -n "$REMOTE_HOME" ] || fail "Could not determine the remote user home directory."
+
+    case "$REMOTE_HOME" in
+        /*) ;;
+        *) fail "Remote home directory is not an absolute path: $REMOTE_HOME" ;;
+    esac
+
+    case "$REMOTE_HOME" in
+        *"'"*) fail "Remote home directory contains a single quote, which this script refuses for safety." ;;
+    esac
+
+    REMOTE_HOME="${REMOTE_HOME%/}"
+    REMOTE_BACKUP_ROOT="$REMOTE_HOME/$REMOTE_BACKUP_SUBDIR"
+    REMOTE_BACKUP_DIR="$REMOTE_BACKUP_ROOT/$RUN_STAMP"
+
+    [ "$REMOTE_DIR" != "$REMOTE_HOME/" ] ||
+        fail "Refusing to use the entire remote home directory as the destination."
+
+    # Recovery directory must not be inside the synchronized destination, otherwise
+    # --delete could interact with the recovery data.
+    case "${REMOTE_BACKUP_ROOT}/" in
+        "${REMOTE_DIR}"*)
+            fail "Remote recovery directory must be outside REMOTE_DIR."
+            ;;
+    esac
+
+    # -----------------------------------------------------------------------------
+    # PRE-FLIGHT: REMOTE RSYNC / DESTINATION
+    # -----------------------------------------------------------------------------
+
+    if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "command -v rsync >/dev/null 2>&1"; then
+        fail "rsync is not installed or not available on the server."
+    fi
+    ui_ok "Remote rsync available"
+
+    if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "test -d '$REMOTE_DIR' && test -w '$REMOTE_DIR'"; then
+        fail "Remote destination directory is missing or not writable: $REMOTE_DIR"
+    fi
+    ui_ok "Remote destination writable"
+    ui_ok "Local source readable"
+
+    # -----------------------------------------------------------------------------
+    # RSYNC VERSIONS
+    # -----------------------------------------------------------------------------
+
+    LOCAL_RSYNC_VERSION="$(rsync --version 2>/dev/null | awk 'NR==1 {print; exit}')"
+    REMOTE_RSYNC_VERSION="$(
+        ssh "${SSH_OPTS[@]}" "$REMOTE" "rsync --version 2>/dev/null | awk 'NR==1 {print; exit}'"
+    )"
+
+    ui_section "Rsync versions"
+    ui_kv "Local"  "$LOCAL_RSYNC_VERSION"
+    ui_kv "Remote" "$REMOTE_RSYNC_VERSION"
+
+    # -----------------------------------------------------------------------------
+    # RSYNC FLAGS
+    # Use only flags supported by Apple's older rsync as well as modern Linux rsync.
+    # -----------------------------------------------------------------------------
+
+    RSYNC_FLAGS=(
+        -rlptzh
+        --partial
+        --progress
+        --stats
+        --itemize-changes
+        --backup
+        "--backup-dir=$REMOTE_BACKUP_DIR"
+        -e "ssh -o BatchMode=yes -o ConnectTimeout=$SSH_TIMEOUT"
+    )
+
+    if [ "$MODE" = "dry-run" ]; then
+        RSYNC_FLAGS+=(--dry-run)
+    fi
+
+    if [ "$MIRROR" -eq 1 ]; then
+        # --delete affects only included paths on the destination. Paths excluded by
+        # FILTER_ARGS are protected; Local Documents is always the source.
+        RSYNC_FLAGS+=(--delete)
+    fi
+
+    EXCLUDE_ARGS=()
+    for pattern in "${DEFAULT_EXCLUDES[@]}"; do
+        EXCLUDE_ARGS+=("--exclude=$pattern")
+    done
+    if [ -f "$EXCLUDE_FILE" ]; then
+        EXCLUDE_ARGS+=("--exclude-from=$EXCLUDE_FILE")
+    fi
+
+    # Build rsync include rules for only the selected folder trees. Parent
+    # directories must be included so rsync can traverse down to each target.
+    # The final --exclude=* protects every path outside SYNC_PATHS from transfer
+    # and from --delete.
+    FILTER_ARGS=()
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        normalized_path="${sync_path#/}"
+        normalized_path="${normalized_path%/}"
+        prefix=""
+        IFS='/' read -r -a path_parts <<< "$normalized_path"
+        for path_part in "${path_parts[@]}"; do
+            prefix="${prefix}/${path_part}"
+            FILTER_ARGS+=("--include=${prefix}/")
+        done
+        FILTER_ARGS+=("--include=/${normalized_path}/***")
+    done
+    FILTER_ARGS+=("--exclude=*")
+
+    # -----------------------------------------------------------------------------
+    # REMOTE RECOVERY DIRECTORY
+    # -----------------------------------------------------------------------------
+
+    if [ "$MODE" = "apply" ]; then
+        if ! ssh "${SSH_OPTS[@]}" \
+            "$REMOTE" \
+            "mkdir -p '$REMOTE_BACKUP_DIR' && test -d '$REMOTE_BACKUP_DIR' && test -w '$REMOTE_BACKUP_DIR'"
+        then
+            fail "Could not create or write remote recovery directory: $REMOTE_BACKUP_DIR"
+        fi
+
+        ui_section "Recovery"
+        ui_kv "Server path" "$REMOTE:$REMOTE_BACKUP_DIR"
+    else
+        printf '\n'
+        ui_warn "Preview only - nothing will be copied, replaced, or deleted."
+    fi
+
+    # -----------------------------------------------------------------------------
+    # BACKUP - EXACTLY ONE TRANSFER RSYNC INVOCATION
+    # -----------------------------------------------------------------------------
+
+    ui_section "Rsync"
+    printf '  %s%sStarting file synchronization...%s\n\n' "$BOLD" "$CYAN" "$RESET"
+
+    rsync \
+        "${RSYNC_FLAGS[@]}" \
+        "${EXCLUDE_ARGS[@]}" \
+        "${FILTER_ARGS[@]}" \
+        "$SOURCE_DIR" \
+        "$REMOTE:$REMOTE_DIR" \
+        2>&1 | tee "$LOG_FILE"
+
+    PIPE_RESULT=("${PIPESTATUS[@]}")
+    RSYNC_EXIT_CODE="${PIPE_RESULT[0]:-1}"
+    TEE_EXIT_CODE="${PIPE_RESULT[1]:-1}"
+
+    printf '\n'
+    ui_rule
+
+    # -----------------------------------------------------------------------------
+    # CHANGE SUMMARY
+    # -----------------------------------------------------------------------------
+
+    NEW_FILES="?"
+    UPDATED_FILES="?"
+    DELETED_ITEMS="?"
+
+    if [ -r "$LOG_FILE" ]; then
+        NEW_FILES="$(awk '/^<f\+/{n++} END {print n+0}' "$LOG_FILE")"
+        UPDATED_FILES="$(awk '/^<f[^+]/{n++} END {print n+0}' "$LOG_FILE")"
+        DELETED_ITEMS="$(awk '/^\*deleting/{n++} END {print n+0}' "$LOG_FILE")"
+    fi
+
+    ui_section "Summary"
+    printf '  %sNew / transferred:%s %s%s%s\n' "$GREEN" "$RESET" "$BOLD" "$NEW_FILES" "$RESET"
+    printf '  %sUpdated:%s           %s%s%s\n' "$YELLOW" "$RESET" "$BOLD" "$UPDATED_FILES" "$RESET"
+    printf '  %sDeleted:%s           %s%s%s\n' "$RED" "$RESET" "$BOLD" "$DELETED_ITEMS" "$RESET"
+
+    # -----------------------------------------------------------------------------
+    # RESULT
+    # -----------------------------------------------------------------------------
+
+    if [ "$TEE_EXIT_CODE" -ne 0 ]; then
+        ui_warn "tee could not write the log cleanly (exit code $TEE_EXIT_CODE)."
+    fi
+
+    if [ "$RSYNC_EXIT_CODE" -eq 0 ]; then
+        if [ "$MODE" = "dry-run" ]; then
+            ui_success_box "Dry Run Completed Successfully!" "No synchronized files were modified."
+            printf '\n'
+            ui_warn 'Review every "*deleting" entry above before applying.'
+        else
+            ui_success_box "Backup Completed Successfully!" "Your selected folders are up to date."
+            printf '\n'
+            ui_kv "Recovery" "$REMOTE:$REMOTE_BACKUP_DIR"
+            printf '  %sRemote-only files removed inside selected folders remain recoverable%s\n' "$DIM" "$RESET"
+            printf '  %sfrom the server recovery directory when backed up by rsync.%s\n' "$DIM" "$RESET"
+        fi
+
+        printf '\n'
+        if [ -r "$LOG_FILE" ]; then
+            printf '  %s📝 Log saved to:%s %s%s%s\n' "$BOLD" "$RESET" "$BLUE" "$LOG_FILE" "$RESET"
+        else
+            ui_warn "Log file was not readable after the transfer: $LOG_FILE"
+        fi
+    else
+        ui_failure_box "Backup Failed!" "rsync exit code: $RSYNC_EXIT_CODE"
+        printf '\n  %sSafety:%s The script does not delete files from the local source.\n' "$BOLD" "$RESET" >&2
+        printf '  %sLog:%s %s\n' "$BOLD" "$RESET" "$LOG_FILE" >&2
+    fi
+
+    # rsync remains authoritative. If rsync succeeded but tee failed, return a
+    # non-zero status so a logging failure is not silently treated as full success.
+    if [ "$RSYNC_EXIT_CODE" -ne 0 ]; then
+        exit "$RSYNC_EXIT_CODE"
+    fi
+    if [ "$TEE_EXIT_CODE" -ne 0 ]; then
+        exit "$TEE_EXIT_CODE"
+    fi
+    exit 0
+)
+
+run_restore() (
+    MODE="$1"
+    MIRROR=1
+
+    # -----------------------------------------------------------------------------
+    # NORMALIZE PATHS / RUN LOCATIONS
+    # -----------------------------------------------------------------------------
+
+    LOCAL_DIR="${LOCAL_DIR%/}/"
+    REMOTE_DIR="${REMOTE_DIR%/}/"
+    REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
+
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$"
+    LOG_FILE="$LOG_DIR/restore_documents_select_${RUN_STAMP}_${MODE}.log"
+    BACKUP_DIR="$BACKUP_ROOT/$RUN_STAMP"
+
+    mkdir -p "$LOG_DIR" || fail "Could not create log directory: $LOG_DIR"
+
+    # -----------------------------------------------------------------------------
+    # BASIC SAFETY CHECKS
+    # -----------------------------------------------------------------------------
+
+    [ -n "${HOME:-}" ] || fail "HOME is not set."
+    [ "$LOCAL_DIR" != "/" ] || fail "Refusing to use / as the destination."
+    [ "$LOCAL_DIR" != "$HOME/" ] || fail "Refusing to use your entire home directory as the destination."
+    [ -d "$LOCAL_DIR" ] || fail "Local destination does not exist: $LOCAL_DIR"
+    [ -w "$LOCAL_DIR" ] || fail "Local destination is not writable: $LOCAL_DIR"
+
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        case "$sync_path" in
+            /*|*"'"*) fail "Unsafe SYNC_PATHS entry: $sync_path" ;;
+        esac
+    done
+
+    # -----------------------------------------------------------------------------
+    # REQUIRED PROGRAMS
+    # -----------------------------------------------------------------------------
+
+    for cmd in ssh rsync tee awk grep date mkdir; do
+        command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is not installed or not in PATH."
+    done
+
+    # -----------------------------------------------------------------------------
+    # SSH OPTIONS
+    # -----------------------------------------------------------------------------
+
+    SSH_OPTS=(
+        -o BatchMode=yes
+        -o ConnectTimeout="$SSH_TIMEOUT"
+    )
+
+    # -----------------------------------------------------------------------------
+    # HEADER
+    # -----------------------------------------------------------------------------
+
+    printf '%s%s╔══════════════════════════════════════════════════════════════╗%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '%s%s║             📂  DOCUMENT RESTORE FROM HOME SERVER            ║%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '%s%s╚══════════════════════════════════════════════════════════════╝%s\n' "$BOLD" "$CYAN" "$RESET"
+    printf '  %sHome server  →  local Documents%s\n' "$DIM" "$RESET"
+
+    if [ "$MODE" = "dry-run" ]; then
+        printf '\n  %s%s[ DRY RUN MODE ]%s %sPreview only — nothing will be changed.%s\n' "$BOLD" "$YELLOW" "$RESET" "$DIM" "$RESET"
+    else
+        printf '\n  %s%s[ APPLY / LIVE ]%s %sReal mirror — local-only files may be removed.%s\n' "$BOLD" "$GREEN" "$RESET" "$DIM" "$RESET"
+    fi
+
+    printf '\n'
+    ui_kv "Timestamp"   "$(date '+%Y-%m-%d %H:%M:%S')"
+    ui_kv "Source"      "$REMOTE:$REMOTE_DIR"
+    ui_kv "Destination" "$LOCAL_DIR"
+    ui_kv "Log"         "$LOG_FILE"
+    ui_kv "Shell"       "Bash $BASH_VERSION"
+    first_folder=1
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        if [ "$first_folder" -eq 1 ]; then
+            printf '  %s%-12s%s %s%s%s\n' "$BOLD" "Folders:" "$RESET" "$BLUE" "$sync_path" "$RESET"
+            first_folder=0
+        else
+            printf '  %s%-12s%s %s%s%s\n' "$BOLD" "" "$RESET" "$BLUE" "$sync_path" "$RESET"
+        fi
+    done
+    if [ -f "$EXCLUDE_FILE" ]; then
+        ui_kv "Excludes" "${#DEFAULT_EXCLUDES[@]} built-in + $EXCLUDE_FILE"
+    else
+        ui_kv "Excludes" "${#DEFAULT_EXCLUDES[@]} built-in patterns"
+    fi
+
+    ui_ok "Script integrity check"
+
+    # -----------------------------------------------------------------------------
+    # PRE-FLIGHT CHECKS
+    # -----------------------------------------------------------------------------
+
+    ui_section "Pre-flight checks"
+    printf '  %sRunning safety and connectivity checks...%s\n' "$YELLOW" "$RESET"
+
+    SSH_ERROR="$(
+        ssh "${SSH_OPTS[@]}" "$REMOTE" "exit" 2>&1
+    )"
+    SSH_STATUS=$?
+
+    if [ "$SSH_STATUS" -ne 0 ]; then
+        ui_fail_line "SSH connection/authentication failed."
+    printf '\n' >&2
+        if [ -n "$SSH_ERROR" ]; then
+            printf '%s\n\n' "$SSH_ERROR" >&2
+        fi
+        printf 'Check loaded SSH keys with:\n\n    ssh-add -l\n\n' >&2
+        exit 1
+    fi
+    ui_ok "SSH authentication"
+
+    if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "command -v rsync >/dev/null 2>&1"; then
+        fail "rsync is not installed or not available on the server."
+    fi
+    ui_ok "Remote rsync available"
+
+    if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "test -d '$REMOTE_DIR' && test -r '$REMOTE_DIR'"; then
+        fail "Remote source directory is missing or unreadable: $REMOTE_DIR"
+    fi
+    ui_ok "Remote source readable"
+
+    # Each selected server folder must exist before rsync is allowed to mirror.
+    # This prevents a missing source folder from deleting its local counterpart.
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        remote_selected="${REMOTE_DIR}${sync_path}"
+        if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "test -d '$remote_selected' && test -r '$remote_selected'"; then
+            fail "Selected remote folder is missing or unreadable: $remote_selected"
+        fi
+    done
+    ui_ok "Selected remote folders readable"
+    ui_ok "Local destination writable"
+
+    # -----------------------------------------------------------------------------
+    # RSYNC VERSIONS
+    # -----------------------------------------------------------------------------
+
+    LOCAL_RSYNC_VERSION="$(rsync --version 2>/dev/null | awk 'NR==1 {print; exit}')"
+    REMOTE_RSYNC_VERSION="$(
+        ssh "${SSH_OPTS[@]}" "$REMOTE" "rsync --version 2>/dev/null | awk 'NR==1 {print; exit}'"
+    )"
+
+    ui_section "Rsync versions"
+    ui_kv "Local"  "$LOCAL_RSYNC_VERSION"
+    ui_kv "Remote" "$REMOTE_RSYNC_VERSION"
+
+    # -----------------------------------------------------------------------------
+    # RSYNC FLAGS
+    # Use only flags supported by Apple's older rsync as well as modern Linux rsync.
+    # -----------------------------------------------------------------------------
+
+    RSYNC_FLAGS=(
+        -rlptzh
+        --partial
+        --progress
+        --stats
+        --itemize-changes
+        --backup
+        "--backup-dir=$BACKUP_DIR"
+        -e "ssh -o BatchMode=yes -o ConnectTimeout=$SSH_TIMEOUT"
+    )
+
+    if [ "$MODE" = "dry-run" ]; then
+        RSYNC_FLAGS+=(--dry-run)
+    fi
+
+    if [ "$MIRROR" -eq 1 ]; then
+        # --delete affects only included paths on the destination. Paths excluded by
+        # FILTER_ARGS are protected; the server is always the source.
+        RSYNC_FLAGS+=(--delete)
+    fi
+
+    EXCLUDE_ARGS=()
+    for pattern in "${DEFAULT_EXCLUDES[@]}"; do
+        EXCLUDE_ARGS+=("--exclude=$pattern")
+    done
+    if [ -f "$EXCLUDE_FILE" ]; then
+        EXCLUDE_ARGS+=("--exclude-from=$EXCLUDE_FILE")
+    fi
+
+    # Build rsync include rules for only the selected folder trees. Parent
+    # directories must be included so rsync can traverse down to each target.
+    # The final --exclude=* protects every path outside SYNC_PATHS from transfer
+    # and from --delete.
+    FILTER_ARGS=()
+    for sync_path in "${SYNC_PATHS[@]}"; do
+        normalized_path="${sync_path#/}"
+        normalized_path="${normalized_path%/}"
+        prefix=""
+        IFS='/' read -r -a path_parts <<< "$normalized_path"
+        for path_part in "${path_parts[@]}"; do
+            prefix="${prefix}/${path_part}"
+            FILTER_ARGS+=("--include=${prefix}/")
+        done
+        FILTER_ARGS+=("--include=/${normalized_path}/***")
+    done
+    FILTER_ARGS+=("--exclude=*")
+
+    # -----------------------------------------------------------------------------
+    # RECOVERY DIRECTORY
+    # -----------------------------------------------------------------------------
+
+    if [ "$MODE" = "apply" ]; then
+        mkdir -p "$BACKUP_DIR" || fail "Could not create recovery directory: $BACKUP_DIR"
+        ui_section "Recovery"
+        ui_kv "Local path" "$BACKUP_DIR"
+    else
+        printf '\n'
+        ui_warn "Preview only - nothing will be copied, replaced, or deleted."
+    fi
+
+    # -----------------------------------------------------------------------------
+    # RESTORE - EXACTLY ONE RSYNC INVOCATION
+    # -----------------------------------------------------------------------------
+
+    ui_section "Rsync"
+    printf '  %s%sStarting file synchronization...%s\n\n' "$BOLD" "$CYAN" "$RESET"
+
+    rsync \
+        "${RSYNC_FLAGS[@]}" \
+        "${EXCLUDE_ARGS[@]}" \
+        "${FILTER_ARGS[@]}" \
+        "$REMOTE:$REMOTE_DIR" \
+        "$LOCAL_DIR" \
+        2>&1 | tee "$LOG_FILE"
+
+    PIPE_RESULT=("${PIPESTATUS[@]}")
+    RSYNC_EXIT_CODE="${PIPE_RESULT[0]:-1}"
+    TEE_EXIT_CODE="${PIPE_RESULT[1]:-1}"
+
+    printf '\n'
+    ui_rule
+
+    # -----------------------------------------------------------------------------
+    # CHANGE SUMMARY
+    # -----------------------------------------------------------------------------
+
+    NEW_FILES="?"
+    UPDATED_FILES="?"
+    DELETED_ITEMS="?"
+
+    if [ -r "$LOG_FILE" ]; then
+        NEW_FILES="$(awk '/^>f\+/{n++} END {print n+0}' "$LOG_FILE")"
+        UPDATED_FILES="$(awk '/^>f[^+]/{n++} END {print n+0}' "$LOG_FILE")"
+        DELETED_ITEMS="$(awk '/^\*deleting/{n++} END {print n+0}' "$LOG_FILE")"
+    fi
+
+    ui_section "Summary"
+    printf '  %sNew / restored:%s    %s%s%s\n' "$GREEN" "$RESET" "$BOLD" "$NEW_FILES" "$RESET"
+    printf '  %sUpdated:%s           %s%s%s\n' "$YELLOW" "$RESET" "$BOLD" "$UPDATED_FILES" "$RESET"
+    printf '  %sDeleted:%s           %s%s%s\n' "$RED" "$RESET" "$BOLD" "$DELETED_ITEMS" "$RESET"
+
+    # -----------------------------------------------------------------------------
+    # RESULT
+    # -----------------------------------------------------------------------------
+
+    if [ "$TEE_EXIT_CODE" -ne 0 ]; then
+        ui_warn "tee could not write the log cleanly (exit code $TEE_EXIT_CODE)."
+    fi
+
+    if [ "$RSYNC_EXIT_CODE" -eq 0 ]; then
+        if [ "$MODE" = "dry-run" ]; then
+            ui_success_box "Dry Run Completed Successfully!" "No synchronized files were modified."
+            printf '\n'
+            ui_warn 'Review every "*deleting" entry above before applying.'
+        else
+            ui_success_box "Restore Completed Successfully!" "Your selected folders are up to date."
+            printf '\n'
+            ui_kv "Recovery" "$BACKUP_DIR"
+            printf '  %sLocal-only files removed inside selected folders remain recoverable%s\n' "$DIM" "$RESET"
+            printf '  %sfrom the recovery directory when backed up by rsync.%s\n' "$DIM" "$RESET"
+        fi
+
+        printf '\n'
+        if [ -r "$LOG_FILE" ]; then
+            printf '  %s📝 Log saved to:%s %s%s%s\n' "$BOLD" "$RESET" "$BLUE" "$LOG_FILE" "$RESET"
+        else
+            ui_warn "Log file was not readable after the transfer: $LOG_FILE"
+        fi
+    else
+        ui_failure_box "Restore Failed!" "rsync exit code: $RSYNC_EXIT_CODE"
+        printf '\n  %sSafety:%s The script does not delete files from the server source.\n' "$BOLD" "$RESET" >&2
+        printf '  %sLog:%s %s\n' "$BOLD" "$RESET" "$LOG_FILE" >&2
+    fi
+
+    # rsync's exit code remains authoritative. If rsync succeeded but tee failed,
+    # return a non-zero code so the logging problem is not silently ignored.
+    if [ "$RSYNC_EXIT_CODE" -ne 0 ]; then
+        exit "$RSYNC_EXIT_CODE"
+    fi
+    if [ "$TEE_EXIT_CODE" -ne 0 ]; then
+        exit "$TEE_EXIT_CODE"
+    fi
+    exit 0
+)
+
+# -----------------------------------------------------------------------------
+# INTERACTIVE CONTROLLER
+# -----------------------------------------------------------------------------
+
+usage() {
+    printf '%s\n' "Usage: $0" "       $0 --help" \
+        'Choose backup or restore, select configured folders, then preview or apply.' \
+        'A live mirror always requires a successful dry run and typed confirmation.'
+}
+
+case "${1:-}" in
+    -h|--help) [ "$#" -eq 1 ] || fail 'Unexpected extra arguments.' 2; usage; exit 0 ;;
+esac
+[ "$#" -eq 0 ] || { usage >&2; fail 'Use the interactive menu; direct apply is disabled.' 2; }
+
+printf '\n%s%sSELECTIVE DOCUMENT SYNC%s\n' "$BOLD" "$CYAN" "$RESET"
+ui_rule
+ui_kv 'Local' "$LOCAL_DIR"
+ui_kv 'Server' "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
+printf '\n  1) Backup  — local Documents -> server\n'
+printf '  2) Restore — server -> local Documents\n'
+printf '  0) Exit\n\n'
+if ! IFS= read -r -p 'Choose operation [1/2/0]: ' choice; then
+    printf '\nCancelled. No synchronization performed.\n'; exit 0
+fi
+case "$choice" in
+    1) operation=backup; runner=run_backup; confirmation=BACKUP
+       sync_source="$LOCAL_DIR"; sync_destination="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
+       deletion_warning='Server-only files within selected folders may be removed.' ;;
+    2) operation=restore; runner=run_restore; confirmation=RESTORE
+       sync_source="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"; sync_destination="$LOCAL_DIR"
+       deletion_warning='Local-only files within selected folders may be removed.' ;;
+    0|q|Q|'') printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
+    *) fail 'Invalid operation. No synchronization performed.' 2 ;;
+esac
+# Select literal configured paths by number, never by shell expression or glob.
+# No implicit "all" on empty input. Both passes use the identical selected array.
+[ "${#AVAILABLE_PATHS[@]}" -gt 0 ] || fail 'No folders configured.' 2
+for path in "${AVAILABLE_PATHS[@]}"; do
+    case "$path" in
+        ''|/*|*/|*//*|*"'"*|*'*'*|*'?'*|*'['*|*']'*|*'\'*|*$'\n'*|*$'\r'*)
+            fail "Unsafe configured folder: $path" 2 ;;
+    esac
+    case "/$path/" in
+        */./*|*/../*) fail "Unsafe configured folder: $path" 2 ;;
+    esac
+done
+printf '\n%sAvailable folders%s\n' "$BOLD" "$RESET"
+for ((i=0; i<${#AVAILABLE_PATHS[@]}; i++)); do
+    printf '  %2d) %s\n' "$((i+1))" "${AVAILABLE_PATHS[i]}"
+done
+printf '   a) All configured folders\n   0) Cancel\n\n'
+printf 'Choose folder numbers separated by spaces (e.g. 1 3 5), or a for all: '
+if ! IFS=' ' read -r -a folder_choices; then
+    printf '\nCancelled. No synchronization performed.\n'; exit 0
+fi
+if [ "${#folder_choices[@]}" -eq 0 ]; then
+    printf '\nCancelled. No synchronization performed.\n'; exit 0
+fi
+SYNC_PATHS=()
+if [ "${#folder_choices[@]}" -eq 1 ]; then
+    case "${folder_choices[0]}" in
+        0|q|Q) printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
+        a|A) SYNC_PATHS=("${AVAILABLE_PATHS[@]}") ;;
+    esac
+fi
+if [ "${#SYNC_PATHS[@]}" -eq 0 ]; then
+    chosen_numbers=()
+    for token in "${folder_choices[@]}"; do
+        matched=0
+        for ((i=0; i<${#AVAILABLE_PATHS[@]}; i++)); do
+            # Compare as strings; never evaluate user input as arithmetic.
+            if [ "$token" = "$((i+1))" ]; then
+                matched=1
+                duplicate=0
+                for seen in "${chosen_numbers[@]}"; do
+                    if [ "$seen" = "$token" ]; then duplicate=1; fi
+                done
+                if [ "$duplicate" -eq 0 ]; then
+                    chosen_numbers+=("$token")
+                    SYNC_PATHS+=("${AVAILABLE_PATHS[i]}")
+                fi
+                break
+            fi
+        done
+        [ "$matched" -eq 1 ] || fail "Invalid folder selection: $token. Nothing synchronized." 2
+    done
+fi
+[ "${#SYNC_PATHS[@]}" -gt 0 ] || fail 'No folders selected.' 2
+printf '\n%sSelected folders:%s\n' "$BOLD" "$RESET"
+printf '  %s\n' "${SYNC_PATHS[@]}"
+
+printf '\n  1) Dry run only (safe preview; default)\n'
+printf '  2) Apply (preview first, then request confirmation)\n'
+printf '  0) Cancel\n\n'
+if ! IFS= read -r -p 'Choose mode [1/2/0, default 1]: ' choice; then
+    printf '\nCancelled. No synchronization performed.\n'; exit 0
+fi
+case "$choice" in
+    1|'') requested_mode=dry-run ;;
+    2) requested_mode=apply ;;
+    0|q|Q) printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
+    *) fail 'Invalid mode. No synchronization performed.' 2 ;;
+esac
+
+# Never allow SSH or rsync to consume responses intended for the menu.
+"$runner" dry-run </dev/null
+preview_status=$?
+if [ "$preview_status" -ne 0 ]; then
+    ui_fail_line 'Preview failed (including possible logging failure). Live synchronization blocked.'
+    exit "$preview_status"
+fi
+if [ "$requested_mode" = dry-run ]; then
+    printf '\nPreview only. No live synchronization performed.\n'
+    exit 0
+fi
+
+printf '\n%s%sLIVE %s CONFIRMATION%s\n' "$BOLD" "$YELLOW" "$confirmation" "$RESET"
+ui_rule
+ui_kv 'Source' "$sync_source"
+ui_kv 'Destination' "$sync_destination"
+printf '  Selected folders:\n'
+printf '    %s\n' "${SYNC_PATHS[@]}"
+ui_warn "$deletion_warning"
+ui_warn 'Review the preview, especially every *deleting entry.'
+ui_warn 'The live run rescans the source and destination; changes since the preview may differ.'
+printf '\nType %s exactly to apply, or press Enter to cancel: ' "$confirmation"
+if ! IFS= read -r answer || [ "$answer" != "$confirmation" ]; then
+    printf '\nCancelled. No live synchronization performed.\n'; exit 0
+fi
+
+"$runner" apply </dev/null
+exit $?
