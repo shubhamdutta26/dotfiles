@@ -32,7 +32,7 @@ hl.unbind("SUPER + SHIFT + P")
 -- Custom binds
 o.bind("SUPER + SHIFT + Z", "Zotero", "zotero")
 o.bind("SUPER + SHIFT + K", "Zettlr", "zettlr")
-o.bind("SUPER + SHIFT + P", "Pika Backup", "pika-backup")
+o.bind("SUPER + SHIFT + P", "Positron", "positron")
 o.bind("SUPER + SHIFT + C", "Proton Calendar", "omarchy-launch-webapp https://calendar.proton.me")
 o.bind("SUPER + SHIFT + D", "SSH to diagonalley", "foot -e ssh shubham@192.168.1.2")
 o.bind("SUPER + SHIFT + A", "SSH to androidstuff", "foot -e ssh shubham@192.168.1.5")
