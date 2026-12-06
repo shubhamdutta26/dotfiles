@@ -109,7 +109,7 @@ install_packages \
     proton-vpn-gtk-app \
     typst \
     pandoc-cli \
-    libreoffice-fresh\
+    libreoffice-fresh \
     jre-openjdk \
     parted dosfstools exfatprogs
 
@@ -119,6 +119,15 @@ install_packages \
     texlive-latexrecommended \
     texlive-latexextra \
     texlive-plaingeneric
+
+# Install the Posit Air formatter for R.
+if command -v air >/dev/null 2>&1; then
+    echo '[SKIP] Posit Air already installed'
+elif [[ $CHECK_ONLY == true ]]; then
+    echo '[CHECK] Posit Air installer would run'
+else
+    curl -LsSf 'https://github.com/posit-dev/air/releases/latest/download/air-installer.sh' | sh
+fi
 
 # TinyTeX intentionally omitted.
 # System TeX Live is installed instead.
@@ -133,7 +142,8 @@ install_aur_packages \
     quarto-cli-bin \
     zotero-bin \
     bibata-cursor-theme-bin \
-    omarchy-flux
+    omarchy-flux \
+    positron-ide-bin
 
 # ==================================================
 # 7. Fonts
