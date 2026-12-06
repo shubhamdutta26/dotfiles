@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# Local Documents Sync 2.1 -- single executable, no formatting commands.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+MOUNT=/mnt/local-docs-backup
+MAP=local_docs_backup
+MAPPER=/dev/mapper/$MAP
+CFG="$HOME/.config/local-docs-sync"
+IDENTITY="$CFG/identity"
+FOLDERS="$CFG/folders.txt"
+DOCS="$HOME/Documents"
+DISK_DOCS="$MOUNT/documents"
+DISK_RECOVERY="$MOUNT/recovery"
+LOCAL_RECOVERY="$HOME/.local-docs-recovery"
+LOGS="$HOME/.local/state/local-docs-sync/logs"
+EXCLUDES="$HOME/.config/sync_documents_excludes.txt"
+MIRROR=0
+USE_EXCLUDES=0
+PATTERNS=( '.DS_Store' 'Thumbs.db' 'desktop.ini' 'Icon?' '*.tmp' '*.temp' '*.swp' '*.bak' '~$*' '.Trash*' '.Trashes' '.Rhistory' '*.pyc' '.git/' '.svn/' 'node_modules/' '__pycache__/' '.cache/' '.venv/' '.quarto/' '.Rproj.user/' )
+die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+need() { for c in "$@"; do command -v "$c" >/dev/null || die "Missing command: $c"; done; }
+heading() { printf '\n=== %s ===\n' "$*"; }
+ask() { local answer; read -r -p "$1 [y/N] " answer || return 1; [[ $answer == y || $answer == Y || $answer == yes ]]; }
+choice() {
+    local prompt=$1 answer i n=0; shift
+    printf '\n%s\n' "$prompt" >&2
+    for i in "$@"; do printf '  %d) %s\n' "$((++n))" "$i" >&2; done
+    read -r -p 'Number (Enter cancels): ' answer || return 1
+    [[ $answer =~ ^[1-9][0-9]{0,5}$ ]] && ((answer <= $#)) || return 1
+    printf '%s\n' "${@:answer:1}"
+}
+# reset numbering independently for every menu, including command substitutions
+menu() { choice "$@"; }
+confirm() { local answer; read -r -p "Type $1 exactly to proceed (Enter cancels): " answer || return 1; [[ $answer == "$1" ]]; }
+valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+machine() { cat /etc/machine-id; }
+check_dir() { [[ ! -L $1 && ( ! -e $1 || -d $1 ) ]] || die "Unsafe directory (symlink or non-directory): $1"; }
+check_path() { local root=$1 rel=$2 p part; local -a parts; check_dir "$root"; p=$root; IFS=/ read -r -a parts <<< "$rel"; for part in "${parts[@]}"; do p="$p/$part"; check_dir "$p"; done; }
+no_submounts() {
+    local root=$1 target=$2 m raw
+    while IFS= read -r raw; do
+        # findmnt --raw hex-escapes unsafe characters; %b decodes those escapes.
+        printf -v m '%b' "$raw"
+        if [[ $m == "$root/"* && ( $m == "$target" || $m == "$target/"* || $target == "$m/"* ) ]]; then die "Nested mount intersects selected path: $m"; fi
+    done <<< "$MOUNT_TARGETS"
+}
+refresh_mounts() { MOUNT_TARGETS=$(findmnt -rn -o TARGET) || die 'Cannot read mount table.'; }
+# Refuse to store document copies or file-name logs on an unencrypted home.
+verify_home() {
+    [[ -d $HOME && $(realpath -e -- "$HOME") == "$HOME" ]] || die 'HOME must be a physical directory.'
+    local source types
+    source=$(findmnt -n -o SOURCE -T "$HOME") || die 'Cannot identify home filesystem.'
+    source=${source%%\[*} # btrfs subvolume suffix
+    [[ -b $source ]] || die "Cannot verify encrypted home block device: $source"
+    types=$(lsblk -snr -o TYPE -- "$source") || die 'Cannot inspect home block device.'
+    grep -qx crypt <<< "$types" || die 'Home does not appear to reside on an encrypted block device; refusing to store logs or recovery here.'
+}
+load_identity() {
+    [[ -f $IDENTITY && ! -L $IDENTITY ]] || die 'Drive not registered. Run local-docs-sync --register /dev/sda1 after manual encryption and mounting.'
+    local -a ids; mapfile -t ids < "$IDENTITY"
+    [[ ${#ids[@]} == 3 && ${ids[0]} == "$(machine)" ]] || die 'Identity invalid or belongs to another Linux installation.'
+    LUKS_UUID=${ids[1]}; FS_UUID=${ids[2]}
+    valid_uuid "$LUKS_UUID" && valid_uuid "$FS_UUID" || die 'Invalid UUID in identity.'
+    DEVICE="/dev/disk/by-uuid/$LUKS_UUID"
+    [[ -b $DEVICE && $(lsblk -dnr -o TYPE "$DEVICE") == part && $(lsblk -dnr -o FSTYPE "$DEVICE") == crypto_LUKS && $(lsblk -dnr -o UUID "$DEVICE") == "$LUKS_UUID" ]] || die 'Registered encrypted partition not found or mismatched.'
+}
+# Linux sysfs exposes the actual direct backing devices, independent of lsblk's tree rendering.
+mapper_has_single_parent() {
+    local dir=$1 expected=$2 actual
+    local -a slaves=("$dir"/*)
+    [[ ${#slaves[@]} == 1 && -L ${slaves[0]} && -r ${slaves[0]}/dev ]] || return 1
+    actual=$(cat -- "${slaves[0]}/dev") || return 1
+    [[ $actual == "$expected" ]]
+}
+verify_mapping() {
+    [[ -b $MAPPER && $(lsblk -dnr -o TYPE "$MAPPER") == crypt ]] || die 'Expected encrypted mapper not found.'
+    local mapper_mm device_mm
+    mapper_mm=$(lsblk -dnr -o MAJ:MIN "$MAPPER") || die 'Cannot identify mapper device number.'
+    device_mm=$(lsblk -dnr -o MAJ:MIN "$DEVICE") || die 'Cannot identify partition device number.'
+    [[ $mapper_mm =~ ^[0-9]+:[0-9]+$ && $device_mm =~ ^[0-9]+:[0-9]+$ ]] || die 'Invalid mapper or partition device number.'
+    mapper_has_single_parent "/sys/dev/block/$mapper_mm/slaves" "$device_mm" || die "Mapper backing partition mismatch: $MAPPER ($mapper_mm) must have exactly $DEVICE ($device_mm) as its direct parent. Check lsblk -f and sudo cryptsetup status $MAP."
+    [[ $(lsblk -dnr -o UUID "$MAPPER") == "$FS_UUID" && $(lsblk -dnr -o FSTYPE "$MAPPER") == ext4 ]] || die 'Wrong ext4 filesystem behind mapper.'
+}
+is_mounted() { findmnt -rn -M "$MOUNT" >/dev/null; }
+verify_mount() {
+    verify_mapping
+    [[ -d $MOUNT && ! -L $MOUNT && $(realpath -e "$MOUNT") == "$MOUNT" ]] || die 'Invalid mount point.'
+    is_mounted || die 'Backup drive is not mounted.'
+    [[ $(findmnt -rn -M "$MOUNT" -o MAJ:MIN) == "$(lsblk -dnr -o MAJ:MIN "$MAPPER")" && $(findmnt -rn -M "$MOUNT" -o FSROOT) == / && $(findmnt -rn -M "$MOUNT" -o FSTYPE) == ext4 ]] || die 'Wrong filesystem or bind mount at backup path.'
+    local opts; opts=$(findmnt -rn -M "$MOUNT" -o OPTIONS)
+    [[ ,$opts, == *,rw,* ]] || die 'Backup filesystem is read-only.'
+}
+register_drive() {
+    [[ ! -e $IDENTITY && ! -L $IDENTITY ]] || die 'Already registered. See README for migration.'
+    DEVICE=$1
+    [[ -b $DEVICE && $(lsblk -dnr -o TYPE "$DEVICE") == part && $(lsblk -dnr -o FSTYPE "$DEVICE") == crypto_LUKS ]] || die 'Registration requires an already encrypted partition; no formatting is performed.'
+    LUKS_UUID=$(lsblk -dnr -o UUID "$DEVICE"); FS_UUID=$(lsblk -dnr -o UUID "$MAPPER")
+    valid_uuid "$LUKS_UUID" && valid_uuid "$FS_UUID" || die 'Cannot read both UUIDs.'
+    verify_mount; refresh_mounts
+    printf 'Partition: %s\nLUKS UUID: %s\nFilesystem UUID: %s\nMount: %s\n' "$DEVICE" "$LUKS_UUID" "$FS_UUID" "$MOUNT"
+    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$DEVICE"
+    confirm REGISTER || { echo 'Registration cancelled.'; return; }
+    local p temp
+    for p in "$DISK_DOCS" "$DISK_RECOVERY"; do
+        no_submounts "$MOUNT" "$p"; check_dir "$p"
+        if [[ ! -d $p ]]; then sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" -- "$p"; fi
+        [[ -O $p && -w $p ]] || die "Directory must be owned and writable by you: $p"
+    done
+    temp=$(mktemp "$CFG/.identity.XXXXXXXX"); printf '%s\n' "$(machine)" "$LUKS_UUID" "$FS_UUID" > "$temp"; mv -T -- "$temp" "$IDENTITY"
+    echo 'Registered successfully. Existing backup data was not changed.'
+}
+status_drive() {
+    load_identity
+    if is_mounted; then verify_mount; echo 'Drive: unlocked and mounted'; df -h "$MOUNT"
+    elif [[ -e $MAPPER || -L $MAPPER ]]; then verify_mapping; echo 'Drive: unlocked, not mounted'
+    else echo 'Drive: locked'; fi
+}
+open_drive() {
+    load_identity
+    if is_mounted; then verify_mount; echo 'Drive already mounted.'; return; fi
+    [[ -d $MOUNT && ! -L $MOUNT && $(realpath -e "$MOUNT") == "$MOUNT" && ! -w $MOUNT && $(stat -c %u "$MOUNT") == 0 ]] || die 'Unmounted mount point must be root-owned and not writable by you.'
+    [[ -z $(ls -A -- "$MOUNT") ]] || die 'Unmounted mount point is not empty.'
+    if [[ ! -e $MAPPER && ! -L $MAPPER ]]; then
+        ask 'Unlock the registered drive now?' || return 1
+        sudo cryptsetup open --type luks "$DEVICE" "$MAP" || die 'Unlock failed.'
+    fi
+    verify_mapping
+    sudo mount -t ext4 -o nosuid,nodev,noexec "$MAPPER" "$MOUNT" || die 'Mount failed; drive may still be unlocked.'
+    verify_mount; df -h "$MOUNT"
+}
+close_drive() {
+    cd -- "$HOME" # release our working directory on backup filesystem
+    load_identity
+    if is_mounted; then verify_mount; sudo umount "$MOUNT" || die 'Unmount failed (possibly in use); not closing mapper.'; fi
+    if [[ -e $MAPPER || -L $MAPPER ]]; then verify_mapping; sudo cryptsetup close "$MAP" || die 'Mapper close failed; drive is still unlocked.'; fi
+    echo 'Drive locked.'
+}
+offer_lock() {
+    local answer
+    cd -- "$HOME"
+    if [[ -e $MAPPER || -L $MAPPER ]] || is_mounted; then
+        read -r -p 'Unmount and lock the drive now? [Y/n] ' answer || { echo 'Drive may remain unlocked; run local-docs-sync --lock.'; return; }
+        case $answer in ''|y|Y|yes) close_drive;; *) echo 'Drive left unlocked by request.';; esac
+    fi
+}
+validate_relative() {
+    local p=$1
+    [[ -n $p && $p != \#* && ! $p =~ [[:cntrl:]] ]] || die "Invalid folder path: $p"
+    case "/$p/" in *//*|*/./*|*/../*) die "Unsafe folder path: $p";; esac
+}
+load_folders() {
+    [[ -f $FOLDERS && ! -L $FOLDERS ]] || die "Missing or unsafe folder list: $FOLDERS"
+    ALL=(); local p old
+    while IFS= read -r p || [[ -n $p ]]; do
+        [[ -z $p || $p == \#* ]] && continue
+        validate_relative "$p"
+        for old in "${ALL[@]}"; do [[ $p != "$old" && $p != "$old/"* && $old != "$p/"* ]] || die "Duplicate or overlapping configured folders: $p / $old"; done
+        ALL+=("$p")
+    done < "$FOLDERS"
+}
+write_folders() {
+    local temp; temp=$(mktemp "$CFG/.folders.XXXXXXXX")
+    { printf '# Paths relative to ~/Documents; one per line.\n'; if ((${#ALL[@]})); then printf '%s\n' "${ALL[@]}"; fi; } > "$temp"
+    mv -T -- "$temp" "$FOLDERS"
+}
+pick_folders() {
+    SELECTED=(); local answer n p old found
+    ((${#ALL[@]})) || { echo 'No configured folders.'; return 1; }
+    for n in "${!ALL[@]}"; do printf ' %2d) %s\n' "$((n+1))" "${ALL[n]}"; done
+    read -r -p 'Numbers separated by spaces, all, or Enter to cancel: ' answer || return 1
+    if [[ $answer == all ]]; then SELECTED=("${ALL[@]}"); else
+        local -a nums; read -r -a nums <<< "$answer"
+        for n in "${nums[@]}"; do
+            [[ $n =~ ^[1-9][0-9]{0,5}$ ]] && ((n <= ${#ALL[@]})) || { echo 'Invalid selection.'; return 1; }
+            SELECTED+=("${ALL[n-1]}")
+        done
+    fi
+    ((${#SELECTED[@]})) || return 1
+    local -a seen=()
+    for p in "${SELECTED[@]}"; do
+        found=0; for old in "${ALL[@]}"; do [[ $p != "$old" ]] || found=1; done
+        ((found)) || die 'Unexpected folder selection.'
+        for old in "${seen[@]}"; do [[ $p != "$old" ]] || { echo 'Duplicate selection.'; return 1; }; done
+        seen+=("$p")
+    done
+}
+manage_folders() {
+    load_folders; local action p old; local -a kept
+    action=$(menu 'Manage folder list' 'Show configured folders' 'Add a folder' 'Remove selected folders from list' 'Back') || return 0
+    case $action in
+        'Show configured folders') printf '  %s\n' "${ALL[@]}";;
+        'Add a folder')
+            read -r -p 'Path relative to ~/Documents (Enter cancels): ' p || return 0
+            [[ -n $p ]] || return 0
+            validate_relative "$p"
+            for old in "${ALL[@]}"; do [[ $p != "$old" && $p != "$old/"* && $old != "$p/"* ]] || die 'Folder overlaps an existing entry.'; done
+            check_path "$DOCS" "$p"; [[ -d $DOCS/$p ]] || die 'Local folder does not exist.'
+            ALL+=("$p"); write_folders; echo 'Folder added.';;
+        'Remove selected folders from list')
+            pick_folders || return 0
+            printf 'Remove these entries from configuration only (no files deleted):\n'; printf '  %s\n' "${SELECTED[@]}"
+            confirm REMOVE || return 0
+            kept=(); local remove
+            for p in "${ALL[@]}"; do remove=0; for old in "${SELECTED[@]}"; do [[ $p != "$old" ]] || remove=1; done; if ((!remove)); then kept+=("$p"); fi; done
+            ALL=("${kept[@]}"); write_folders;;
+    esac
+}
+# Check file-type conflicts and special files without following links. This deliberately
+# rejects conflicts even in excluded trees, rather than silently risking replacement.
+check_tree() {
+    python3 - "$1" "$2" <<'PY'
+import os, stat, sys
+src, dst = sys.argv[1:]
+def walk_error(e): raise e
+def kind(p):
+    try: return stat.S_IFMT(os.lstat(p).st_mode)
+    except FileNotFoundError: return None
+try:
+    for root, dirs, files in os.walk(src, followlinks=False, onerror=walk_error):
+        for name in dirs + files:
+            p = os.path.join(root, name)
+            q = os.path.join(dst, os.path.relpath(p, src))
+            a, b = kind(p), kind(q)
+            if a not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+                raise ValueError(f'Unsupported source file type: {p!r}')
+            if b is not None and a != b:
+                raise ValueError(f'File/directory/link type conflict: {p!r} -> {q!r}')
+    if os.path.isdir(dst):
+        for root, dirs, files in os.walk(dst, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                p = os.path.join(root, name)
+                if kind(p) not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+                    raise ValueError(f'Unsupported destination file type: {p!r}')
+except (OSError, ValueError) as e:
+    print(f'Preflight rejected transfer: {e}', file=sys.stderr)
+    sys.exit(1)
+PY
+}
+preflight() {
+    verify_mount; refresh_mounts
+    [[ -d $DOCS && $(realpath -e "$DOCS") == "$DOCS" && -d $DISK_DOCS && ! -L $DISK_DOCS && -d $DISK_RECOVERY && ! -L $DISK_RECOVERY ]] || die 'Missing or unsafe Documents/recovery root.'
+    [[ $DOCS != "$MOUNT" && $DOCS != "$MOUNT/"* && $MOUNT != "$DOCS/"* ]] || die 'Documents and backup overlap.'
+    no_submounts "$HOME" "$DOCS" # require all Documents on same encrypted home mount
+    no_submounts "$MOUNT" "$DISK_DOCS"; no_submounts "$MOUNT" "$DISK_RECOVERY"
+    no_submounts "$HOME" "$LOCAL_RECOVERY"; no_submounts "$HOME" "$LOGS"
+    check_path "$HOME" ".local/state/local-docs-sync/logs"
+    check_dir "$RECOVERY"; check_dir "$DST"
+    [[ -w $DST ]] || die 'Destination is not writable.'
+    local p
+    for p in "${SELECTED[@]}"; do
+        check_path "$SRC" "$p"; check_path "$DST" "$p"
+        [[ -d $SRC/$p && -r $SRC/$p && -x $SRC/$p ]] || die "Selected source missing or unreadable: $SRC/$p"
+        check_tree "$SRC/$p" "$DST/$p" || die 'Resolve file-type conflicts or unsupported files manually; no transfer started.'
+        if ((MIRROR)); then
+            [[ -n $(find "$SRC/$p" -xdev ! -type d -print -quit) ]] || die "Mirror refused: selected source has no files: $SRC/$p"
+        fi
+    done
+}
+# Rsync's standard local transfer creates a temporary file then renames it.
+# No --inplace, --remove-source-files, --delete-excluded or --ignore-errors.
+make_flags() {
+    FLAGS=(-rlptH --one-file-system --mkpath --checksum --itemize-changes --out-format='%i %n%L' --backup)
+    if ((MIRROR)); then FLAGS+=(--delete-delay); fi
+    if ((USE_EXCLUDES)); then
+        local p; for p in "${PATTERNS[@]}"; do FLAGS+=("--exclude=$p"); done
+        if [[ -e $EXCLUDES || -L $EXCLUDES ]]; then
+            [[ -f $EXCLUDES && ! -L $EXCLUDES && -r $EXCLUDES ]] || die 'Unsafe custom exclusion file.'
+            # Snapshot literal patterns; never reread a changing file mid-operation.
+            local -a patterns; mapfile -t patterns < "$EXCLUDES"
+            for p in "${patterns[@]}"; do [[ -z $p || $p == \#* || $p == \;* ]] || FLAGS+=("--exclude=$p"); done
+        fi
+    fi
+}
+run_plan() {
+    local out=$1 p
+    : > "$out" || die 'Cannot create preview log.'
+    for p in "${SELECTED[@]}"; do
+        verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
+        [[ -d $SRC/$p ]] || die 'Source disappeared.'
+        printf '\n--- %s ---\n' "$p" >> "$out"
+        rsync "${FLAGS[@]}" --dry-run --stats "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" >> "$out" 2>&1 || { cat "$out"; die 'Preview failed. Nothing transferred.'; }
+    done
+}
+# Compare itemized changes (not rsync timing/statistics) before writing.
+plan_items() { awk '/^--- / || /^\*deleting / || ($0 ~ /^[<>ch.][fdLDS]/ && substr($0,12,1)==" ") {print}' "$1"; }
+plan_space() {
+    local required free
+    required=$(awk '/^Total transferred file size:/ {gsub(/,/,"",$5); sum+=$5} END {printf "%.0f\n",sum}' "$1")
+    free=$(df -B1 --output=avail "$DST" | tail -n 1 | tr -d ' ')
+    [[ $required =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] || die 'Cannot estimate free space.'
+    printf 'Estimated bytes to transfer: %s; free destination bytes: %s\n' "$required" "$free"
+    # Conservative reserve; full incoming changed-file size, without credit for deletes.
+    ((free >= required + 67108864)) || die 'Insufficient free space including a 64 MiB reserve. No transfer started.'
+}
+transfer_apply() {
+    local p log=$1 run=$2
+    for p in "${SELECTED[@]}"; do
+        verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
+        [[ -d $SRC/$p ]] || die "Source disappeared; transfer incomplete. See $log and $run"
+        printf '\n--- %s ---\n' "$p" | tee -a "$log" || die 'Cannot write transfer log.'
+        if ! rsync "${FLAGS[@]}" --stats "--backup-dir=$run/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$log"; then
+            die "Transfer or logging failed. Earlier folders/files may have changed. See $log and $run. Do not reverse-sync blindly."
+        fi
+    done
+    sync -f "$DST" || die 'Filesystem flush failed; check disk and log.'
+}
+transfer_verify() {
+    local log=$1 p out
+    for p in "${SELECTED[@]}"; do
+        verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
+        [[ -d $SRC/$p ]] || die 'Source disappeared during verification.'
+        out=$(rsync "${FLAGS[@]}" --dry-run "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1) || { printf '%s\n' "$out" >> "$log"; die 'Verification rsync failed.'; }
+        if [[ -n $out ]]; then printf '%s\n' "$out" | tee -a "$log"; die 'Verification found remaining differences. Source may have changed; inspect log before retrying.'; fi
+    done
+}
+transfer_flow() {
+    local direction=$1 preview recheck run log phrase
+    load_identity; load_folders
+    heading "${direction^^}"
+    if [[ $direction == backup ]]; then SRC=$DOCS; DST=$DISK_DOCS; RECOVERY=$DISK_RECOVERY; else SRC=$DISK_DOCS; DST=$DOCS; RECOVERY=$LOCAL_RECOVERY; fi
+    printf 'Source: %s\nDestination: %s\n' "$SRC" "$DST"
+    pick_folders || return 0
+    if ((MIRROR)); then echo 'Mode: EXACT MIRROR (destination-only files archived and removed).'; else echo 'Mode: KEEP (no destination-only files deleted).'; fi
+    if ((USE_EXCLUDES)); then echo 'Coverage: previous exclusion patterns.'; else echo 'Coverage: all files, including hidden files.'; fi
+    open_drive || return 0
+    cd -- "$MOUNT" # hold mount busy for normal unmount while transferring
+    preflight; make_flags
+    mkdir -p -- "$LOGS"; check_dir "$LOGS"
+    preview=$(mktemp "$LOGS/$direction-preview-XXXXXXXX.log")
+    printf '\nSelected folders:\n'; printf '  %s\n' "${SELECTED[@]}"
+    printf 'Source: %s\nDestination: %s\nRecovery: %s\n' "$SRC" "$DST" "$RECOVERY"
+    echo 'Close editors and pause other sync tools. Preview performs no document writes.'
+    run_plan "$preview"; cat "$preview"; plan_space "$preview"
+    printf '\nPreview log: %s\n' "$preview"
+    if ((MIRROR)); then phrase="MIRROR ${direction^^}"; else phrase="${direction^^}"; fi
+    if [[ $direction == restore ]]; then echo 'WARNING: restore may overwrite newer NVMe files. Displaced files are archived.'; fi
+    echo 'Review all changed and *deleting entries; keep mode can also overwrite files.'
+    if ! confirm "$phrase"; then echo 'Cancelled; no documents changed.'; offer_lock; return 0; fi
+    preflight
+    recheck=$(mktemp "$LOGS/$direction-recheck-XXXXXXXX.log")
+    run_plan "$recheck"; plan_space "$recheck"
+    if ! cmp -s <(plan_items "$preview") <(plan_items "$recheck"); then die "Plan changed after confirmation; no transfer started. Review $recheck and rerun."; fi
+    verify_mount
+    mkdir -p -- "$RECOVERY"; check_dir "$RECOVERY"
+    run=$(mktemp -d "$RECOVERY/$(date +%Y%m%d-%H%M%S)-XXXXXXXX")
+    log=$(mktemp "$LOGS/$direction-apply-XXXXXXXX.log")
+    printf 'Direction: %s\nSource: %s\nDestination: %s\nRecovery: %s\nMirror: %s\nExclusions: %s\n' "$direction" "$SRC" "$DST" "$run" "$MIRROR" "$USE_EXCLUDES" > "$log"
+    printf 'Selected: %s\n' "${SELECTED[@]}" >> "$log"
+    printf 'Recovery: %s\nLog: %s\n' "$run" "$log"
+    transfer_apply "$log" "$run"
+    heading 'Post-transfer checksum verification'
+    transfer_verify "$log"
+    printf 'Verified at %s\n' "$(date -Is)" >> "$log"
+    echo 'SUCCESS: selected files verified against the source. No source files were removed.'
+    printf 'Recovery: %s\nLog: %s\n' "$run" "$log"
+    offer_lock
+}
+recovery_browse() {
+    local which root p selected
+    local -a runs=()
+    which=$(menu 'Browse recovery history (read only)' 'Internal drive recovery' 'NVMe restore recovery' 'Back') || return 0
+    case $which in 'Internal drive recovery') open_drive || return 0; root=$DISK_RECOVERY;; 'NVMe restore recovery') root=$LOCAL_RECOVERY;; *) return 0;; esac
+    check_dir "$root"; refresh_mounts; no_submounts "$HOME" "$LOCAL_RECOVERY"; no_submounts "$MOUNT" "$DISK_RECOVERY"
+    if [[ ! -d $root ]]; then echo 'No recovery directory yet.'; return; fi
+    printf 'Recovery root: %s\n' "$root"
+    # Display run names and sizes; no automatic deletion or recovery replay.
+    while IFS= read -r -d '' p; do
+        du -sh -- "$p"
+        runs+=("${p##*/}")
+    done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -print0)
+    if ((${#runs[@]})) && ask 'List files from one recovery run?'; then
+        selected=$(menu 'Choose recovery run' "${runs[@]}") || selected=''
+        if [[ -n $selected ]]; then
+            for p in "${runs[@]}"; do
+                if [[ $p == "$selected" ]]; then
+                    check_dir "$root/$p"
+                    find "$root/$p" -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort
+                    break
+                fi
+            done
+        fi
+    fi
+    echo 'To inspect or recover a file, copy it to a separate scratch directory first. Do not overwrite live data blindly.'
+    if [[ $root == "$DISK_RECOVERY" ]]; then offer_lock; fi
+}
+usage() { cat <<'HELP'
+Local Documents Sync 2.1
+  local-docs-sync                 Interactive menu
+  local-docs-sync --backup        Guided backup (mandatory preview)
+  local-docs-sync --restore       Guided restore (mandatory preview)
+  local-docs-sync --status        Show registered drive status
+  local-docs-sync --unlock        Ask to unlock and mount
+  local-docs-sync --lock          Unmount and lock
+  local-docs-sync --register DEV  Register an already encrypted/mounted partition
+  local-docs-sync --backup --mirror   Advanced: exact mirror (extra confirmation)
+  local-docs-sync --restore --mirror  Advanced: exact mirror (extra confirmation)
+  Add --exclude to either direction to use the previous exclusion patterns.
+  Default: keep destination-only files and include all files.
+  local-docs-sync --help          This help
+No formatting, unattended apply, automatic recovery pruning or server access.
+HELP
+}
+main() {
+    case ${1:-} in --help|-h) usage; return;; --version) echo 'local-docs-sync 2.1'; return;; esac
+    [[ $EUID != 0 ]] || die 'Run as normal desktop user, not sudo.'
+    need rsync lsblk findmnt flock readlink realpath sudo cryptsetup mount umount install python3 awk cmp df sync mktemp grep find
+    rsync --mkpath --version >/dev/null || die 'rsync 3.2.3 or newer is required.'
+    verify_home
+    [[ -t 0 && -t 1 ]] || die 'Run in an interactive terminal.'
+    if [[ ${1:-} == --plain ]]; then shift; fi
+    refresh_mounts; no_submounts "$HOME" "$CFG"
+    check_dir "$HOME/.config"; check_dir "$CFG"; mkdir -p -- "$CFG"
+    [[ ! -L $CFG/operation.lock ]] || die 'Unsafe lock path.'
+    exec 9>"$CFG/operation.lock"; flock -n 9 || die 'Another local backup/restore/drive operation is running.'
+    # Never claim that a failure automatically re-locks the drive.
+    trap 'rc=$?; if ((rc != 0)) && { [[ -e $MAPPER || -L $MAPPER ]] || is_mounted; }; then if [[ -f $IDENTITY ]]; then printf "\nDrive may still be unlocked. When safe, run local-docs-sync --lock.\n" >&2; else printf "\nRegistration incomplete. Drive may still be unlocked. Inspect lsblk -f; do not format the drive again.\n" >&2; fi; fi' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM
+    case ${1:-} in
+        --register) [[ $# == 2 ]] || die 'Supply one partition device.'; register_drive "$2"; return;;
+        --status) [[ $# == 1 ]] || die 'Unexpected arguments.'; status_drive; return;;
+        --unlock) [[ $# == 1 ]] || die 'Unexpected arguments.'; open_drive || true; return;;
+        --lock) [[ $# == 1 ]] || die 'Unexpected arguments.'; close_drive; return;;
+        --backup|--restore)
+            local direction=${1#--}; shift
+            while (($#)); do
+                case $1 in --mirror) MIRROR=1;; --exclude) USE_EXCLUDES=1;; *) die "Unknown transfer option: $1";; esac
+                shift
+            done
+            transfer_flow "$direction"; return;;
+        '') ;;
+        *) usage; die 'Unknown arguments.';;
+    esac
+    load_identity
+    local action
+    while true; do
+        heading 'LOCAL DOCUMENTS SYNC 2.1'
+        action=$(menu 'Choose an operation' 'Backup: NVMe -> internal drive' 'Restore: internal drive -> NVMe' 'Manage configured folders' 'Drive status and space' 'Browse recovery history' 'Unmount and lock drive' 'Exit') || action=Exit
+        case $action in
+            'Backup: NVMe -> internal drive') transfer_flow backup;;
+            'Restore: internal drive -> NVMe') transfer_flow restore;;
+            'Manage configured folders') manage_folders;;
+            'Drive status and space') status_drive;;
+            'Browse recovery history') recovery_browse;;
+            'Unmount and lock drive') close_drive;;
+            'Exit') offer_lock; return;;
+        esac
+    done
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
