@@ -1,33 +1,132 @@
+
 {
+    // Font configuration
+    "editor.fontFamily": "'Maple Mono NF', monospace",
+    "editor.fontLigatures": true,
+    "terminal.integrated.fontFamily": "Maple Mono NF",
+
+    // File associations
     "files.associations": {
         "**/.posit/ai/providers.json": "jsonc",
         "**/.posit/ai/auth/data.json": "jsonc",
         "**/.posit/assistant/settings.json": "jsonc",
         "renv.lock": "json"
-    }
-}
+    },
 
-{
+    // Editor appearance
+    "editor.lineNumbers": "relative",
+    "editor.rulers": [
+        80,
+        {
+            "color": "#b22222",
+            "column": 120
+        }
+    ],
+
+    // R configuration
+    "[r]": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "posit.air-vscode"
+    },
+
+    // Quarto configuration
     "[quarto]": {
         "editor.formatOnSave": true,
         "editor.defaultFormatter": "quarto.quarto",
         "editor.wordWrap": "on",
         "editor.guides.bracketPairs": "active",
-        "editor.language.brackets": [[":::", ":::"]],
-        "editor.language.colorizedBracketPairs": [[":::", ":::"]]
+        "editor.language.brackets": [
+            [":::", ":::"]
+        ],
+        "editor.language.colorizedBracketPairs": [
+            [":::", ":::"]
+        ]
     },
-    "editor.rulers": [80, { "color": "#b22222", "column": 120 }],
-    "files.watcherExclude": { "**/.quarto/**": true },
-    "search.exclude": { "**/.quarto": true, "**/_freeze": true }
+
+    // File watcher exclusions
+    "files.watcherExclude": {
+        "**/.quarto/**": true
+    },
+
+    // Search exclusions
+    "search.exclude": {
+        "**/.quarto": true,
+        "**/_freeze": true
+    },
+
+    // Vim configuration
+    "vim.useSystemClipboard": true,
+    "vim.hlsearch": true,
+    "vim.incsearch": true,
+    "vim.timeout": 500,
+
+    // Use jj to exit Insert mode
+    "vim.insertModeKeyBindingsNonRecursive": [
+        {
+            "before": ["j", "j"],
+            "after": ["<Esc>"]
+        }
+    ]
+}
+{
+    // Font configuration
+    "editor.fontFamily": "'Maple Mono NF', monospace",
+    "editor.fontLigatures": true,
+    "terminal.integrated.fontFamily": "Maple Mono NF",
+
+    // File associations
+    "files.associations": {
+        "**/.posit/ai/providers.json": "jsonc",
+        "**/.posit/ai/auth/data.json": "jsonc",
+        "**/.posit/assistant/settings.json": "jsonc",
+        "renv.lock": "json"
+    },
+
+    // Editor rulers
+    "editor.rulers": [
+        80,
+        {
+            "color": "#b22222",
+            "column": 120
+        }
+    ],
+
+    // R configuration
+    "[r]": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "posit.air-vscode"
+    },
+
+    // Quarto configuration
+    "[quarto]": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "quarto.quarto",
+        "editor.wordWrap": "on",
+        "editor.guides.bracketPairs": "active",
+        "editor.language.brackets": [
+            [":::", ":::"]
+        ],
+        "editor.language.colorizedBracketPairs": [
+            [":::", ":::"]
+        ]
+    },
+
+    // File watcher exclusions
+    "files.watcherExclude": {
+        "**/.quarto/**": true
+    },
+
+    // Search exclusions
+    "search.exclude": {
+        "**/.quarto": true,
+        "**/_freeze": true
+    }
 }
 
-{
-  "[r]": {
-    "editor.formatOnSave": true,
-    "editor.defaultFormatter": "Posit.air-vscode"
-  },
-  "[quarto]": {
-    "editor.formatOnSave": true,
-    "editor.defaultFormatter": "quarto.quarto"
-  }
-}
+"vim.insertModeKeyBindingsNonRecursive": [
+    {
+        "before": ["j", "j"],
+        "after": ["<Esc>"]
+    }
+],
+"vim.timeout": 500
