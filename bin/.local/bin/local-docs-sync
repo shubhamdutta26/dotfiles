@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local Documents Sync 2.1 -- single executable, no formatting commands.
+# Local Documents Sync 2.2 -- single executable, no formatting commands.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -8,7 +8,17 @@ MAP=local_docs_backup
 MAPPER=/dev/mapper/$MAP
 CFG="$HOME/.config/local-docs-sync"
 IDENTITY="$CFG/identity"
-FOLDERS="$CFG/folders.txt"
+# EDIT ONLY THIS LIST to change which folders are offered for backup/restore.
+# Paths are relative to ~/Documents. Quote each path; no overlapping entries.
+FOLDERS=(
+    "01_Personal"
+    # "02_Work"
+    "03_Documents"
+    "04_DSFE"
+    "05_Job-search"
+    "06_Books"
+    "07_Softwares"
+)
 DOCS="$HOME/Documents"
 DISK_DOCS="$MOUNT/documents"
 DISK_RECOVERY="$MOUNT/recovery"
@@ -17,6 +27,8 @@ LOGS="$HOME/.local/state/local-docs-sync/logs"
 EXCLUDES="$HOME/.config/sync_documents_excludes.txt"
 MIRROR=0
 USE_EXCLUDES=0
+CHECKSUM=0
+VERIFY_ONLY=0
 PATTERNS=( '.DS_Store' 'Thumbs.db' 'desktop.ini' 'Icon?' '*.tmp' '*.temp' '*.swp' '*.bak' '~$*' '.Trash*' '.Trashes' '.Rhistory' '*.pyc' '.git/' '.svn/' 'node_modules/' '__pycache__/' '.cache/' '.venv/' '.quarto/' '.Rproj.user/' )
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 need() { for c in "$@"; do command -v "$c" >/dev/null || die "Missing command: $c"; done; }
@@ -150,19 +162,12 @@ validate_relative() {
     case "/$p/" in *//*|*/./*|*/../*) die "Unsafe folder path: $p";; esac
 }
 load_folders() {
-    [[ -f $FOLDERS && ! -L $FOLDERS ]] || die "Missing or unsafe folder list: $FOLDERS"
     ALL=(); local p old
-    while IFS= read -r p || [[ -n $p ]]; do
-        [[ -z $p || $p == \#* ]] && continue
+    for p in "${FOLDERS[@]}"; do
         validate_relative "$p"
         for old in "${ALL[@]}"; do [[ $p != "$old" && $p != "$old/"* && $old != "$p/"* ]] || die "Duplicate or overlapping configured folders: $p / $old"; done
         ALL+=("$p")
-    done < "$FOLDERS"
-}
-write_folders() {
-    local temp; temp=$(mktemp "$CFG/.folders.XXXXXXXX")
-    { printf '# Paths relative to ~/Documents; one per line.\n'; if ((${#ALL[@]})); then printf '%s\n' "${ALL[@]}"; fi; } > "$temp"
-    mv -T -- "$temp" "$FOLDERS"
+    done
 }
 pick_folders() {
     SELECTED=(); local answer n p old found
@@ -185,59 +190,45 @@ pick_folders() {
         seen+=("$p")
     done
 }
-manage_folders() {
-    load_folders; local action p old; local -a kept
-    action=$(menu 'Manage folder list' 'Show configured folders' 'Add a folder' 'Remove selected folders from list' 'Back') || return 0
-    case $action in
-        'Show configured folders') printf '  %s\n' "${ALL[@]}";;
-        'Add a folder')
-            read -r -p 'Path relative to ~/Documents (Enter cancels): ' p || return 0
-            [[ -n $p ]] || return 0
-            validate_relative "$p"
-            for old in "${ALL[@]}"; do [[ $p != "$old" && $p != "$old/"* && $old != "$p/"* ]] || die 'Folder overlaps an existing entry.'; done
-            check_path "$DOCS" "$p"; [[ -d $DOCS/$p ]] || die 'Local folder does not exist.'
-            ALL+=("$p"); write_folders; echo 'Folder added.';;
-        'Remove selected folders from list')
-            pick_folders || return 0
-            printf 'Remove these entries from configuration only (no files deleted):\n'; printf '  %s\n' "${SELECTED[@]}"
-            confirm REMOVE || return 0
-            kept=(); local remove
-            for p in "${ALL[@]}"; do remove=0; for old in "${SELECTED[@]}"; do [[ $p != "$old" ]] || remove=1; done; if ((!remove)); then kept+=("$p"); fi; done
-            ALL=("${kept[@]}"); write_folders;;
-    esac
-}
-# Check file-type conflicts and special files without following links. This deliberately
-# rejects conflicts even in excluded trees, rather than silently risking replacement.
+# Metadata-only conflict scan. Do not read file contents or follow symlinks.
+# KEEP never acts on destination-only entries; mirror also checks those entries.
 check_tree() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "$MIRROR" <<'PYTHON'
 import os, stat, sys
-src, dst = sys.argv[1:]
-def walk_error(e): raise e
+src, dst, mirror = sys.argv[1:]
+allowed = (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK)
 def kind(p):
     try: return stat.S_IFMT(os.lstat(p).st_mode)
     except FileNotFoundError: return None
 try:
-    for root, dirs, files in os.walk(src, followlinks=False, onerror=walk_error):
-        for name in dirs + files:
-            p = os.path.join(root, name)
-            q = os.path.join(dst, os.path.relpath(p, src))
-            a, b = kind(p), kind(q)
-            if a not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
-                raise ValueError(f'Unsupported source file type: {p!r}')
-            if b is not None and a != b:
-                raise ValueError(f'File/directory/link type conflict: {p!r} -> {q!r}')
-    if os.path.isdir(dst):
+    stack = [(src, dst, os.path.isdir(dst))]
+    while stack:
+        aroot, broot, dest_exists = stack.pop()
+        with os.scandir(aroot) as entries:
+            for e in entries:
+                a = stat.S_IFMT(e.stat(follow_symlinks=False).st_mode)
+                q = os.path.join(broot, e.name)
+                b = kind(q) if dest_exists else None
+                if a not in allowed:
+                    raise ValueError(f'Unsupported source file type: {e.path!r}')
+                if b is not None and a != b:
+                    raise ValueError(f'File/directory/link type conflict: {e.path!r} -> {q!r}')
+                if a == stat.S_IFDIR:
+                    stack.append((e.path, q, b == stat.S_IFDIR))
+    if mirror == '1' and os.path.isdir(dst):
+        def walk_error(e): raise e
         for root, dirs, files in os.walk(dst, followlinks=False, onerror=walk_error):
             for name in dirs + files:
                 p = os.path.join(root, name)
-                if kind(p) not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+                if kind(p) not in allowed:
                     raise ValueError(f'Unsupported destination file type: {p!r}')
 except (OSError, ValueError) as e:
     print(f'Preflight rejected transfer: {e}', file=sys.stderr)
     sys.exit(1)
-PY
+PYTHON
 }
 preflight() {
+    local scan=${1:-full}
     verify_mount; refresh_mounts
     [[ -d $DOCS && $(realpath -e "$DOCS") == "$DOCS" && -d $DISK_DOCS && ! -L $DISK_DOCS && -d $DISK_RECOVERY && ! -L $DISK_RECOVERY ]] || die 'Missing or unsafe Documents/recovery root.'
     [[ $DOCS != "$MOUNT" && $DOCS != "$MOUNT/"* && $MOUNT != "$DOCS/"* ]] || die 'Documents and backup overlap.'
@@ -251,7 +242,10 @@ preflight() {
     for p in "${SELECTED[@]}"; do
         check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p && -r $SRC/$p && -x $SRC/$p ]] || die "Selected source missing or unreadable: $SRC/$p"
-        check_tree "$SRC/$p" "$DST/$p" || die 'Resolve file-type conflicts or unsupported files manually; no transfer started.'
+        if [[ $scan == full ]]; then
+            printf 'Checking folder metadata: %s\n' "$p"
+            check_tree "$SRC/$p" "$DST/$p" || die 'Resolve file-type conflicts or unsupported files manually; no transfer started.'
+        fi
         if ((MIRROR)); then
             [[ -n $(find "$SRC/$p" -xdev ! -type d -print -quit) ]] || die "Mirror refused: selected source has no files: $SRC/$p"
         fi
@@ -260,7 +254,8 @@ preflight() {
 # Rsync's standard local transfer creates a temporary file then renames it.
 # No --inplace, --remove-source-files, --delete-excluded or --ignore-errors.
 make_flags() {
-    FLAGS=(-rlptH --one-file-system --mkpath --checksum --itemize-changes --out-format='%i %n%L' --backup)
+    FLAGS=(-rlptH --one-file-system --mkpath --itemize-changes --out-format='%i %n%L' --backup)
+    if ((CHECKSUM || VERIFY_ONLY)); then FLAGS+=(--checksum); fi
     if ((MIRROR)); then FLAGS+=(--delete-delay); fi
     if ((USE_EXCLUDES)); then
         local p; for p in "${PATTERNS[@]}"; do FLAGS+=("--exclude=$p"); done
@@ -278,15 +273,15 @@ run_plan() {
     for p in "${SELECTED[@]}"; do
         verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p ]] || die 'Source disappeared.'
-        printf '\n--- %s ---\n' "$p" >> "$out"
-        rsync "${FLAGS[@]}" --dry-run --stats "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" >> "$out" 2>&1 || { cat "$out"; die 'Preview failed. Nothing transferred.'; }
+        printf '\n--- %s ---\n' "$p" | tee -a "$out" || die 'Cannot write preview log.'
+        rsync "${FLAGS[@]}" --dry-run --stats --info=flist2 "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$out" || die 'Preview failed. Nothing transferred.' 
     done
 }
-# Compare itemized changes (not rsync timing/statistics) before writing.
+# Extract itemized changes (not rsync timing/statistics) for the read-only audit.
 plan_items() { awk '/^--- / || /^\*deleting / || ($0 ~ /^[<>ch.][fdLDS]/ && substr($0,12,1)==" ") {print}' "$1"; }
 plan_space() {
     local required free
-    required=$(awk '/^Total transferred file size:/ {gsub(/,/,"",$5); sum+=$5} END {printf "%.0f\n",sum}' "$1")
+    required=$(awk -v expected="${#SELECTED[@]}" '/^Total transferred file size:/ {gsub(/,/,"",$5); if ($5 !~ /^[0-9]+$/) exit 1; sum+=$5; n++} END {if (n!=expected) exit 1; printf "%.0f\n",sum}' "$1") || die 'Cannot read complete transfer-size estimate.' 
     free=$(df -B1 --output=avail "$DST" | tail -n 1 | tr -d ' ')
     [[ $required =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] || die 'Cannot estimate free space.'
     printf 'Estimated bytes to transfer: %s; free destination bytes: %s\n' "$required" "$free"
@@ -299,7 +294,7 @@ transfer_apply() {
         verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p ]] || die "Source disappeared; transfer incomplete. See $log and $run"
         printf '\n--- %s ---\n' "$p" | tee -a "$log" || die 'Cannot write transfer log.'
-        if ! rsync "${FLAGS[@]}" --stats "--backup-dir=$run/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$log"; then
+        if ! rsync "${FLAGS[@]}" --stats --info=progress2 "--backup-dir=$run/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$log"; then
             die "Transfer or logging failed. Earlier folders/files may have changed. See $log and $run. Do not reverse-sync blindly."
         fi
     done
@@ -309,50 +304,82 @@ transfer_verify() {
     local log=$1 p out
     for p in "${SELECTED[@]}"; do
         verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
+        printf 'Checksum verification: %s\n' "$p"
         [[ -d $SRC/$p ]] || die 'Source disappeared during verification.'
         out=$(rsync "${FLAGS[@]}" --dry-run "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1) || { printf '%s\n' "$out" >> "$log"; die 'Verification rsync failed.'; }
         if [[ -n $out ]]; then printf '%s\n' "$out" | tee -a "$log"; die 'Verification found remaining differences. Source may have changed; inspect log before retrying.'; fi
     done
 }
 transfer_flow() {
-    local direction=$1 preview recheck run log phrase
+    local direction=$1 preview run log phrase
     load_identity; load_folders
     heading "${direction^^}"
     if [[ $direction == backup ]]; then SRC=$DOCS; DST=$DISK_DOCS; RECOVERY=$DISK_RECOVERY; else SRC=$DISK_DOCS; DST=$DOCS; RECOVERY=$LOCAL_RECOVERY; fi
     printf 'Source: %s\nDestination: %s\n' "$SRC" "$DST"
     pick_folders || return 0
+    if ((VERIFY_ONLY)); then echo 'Read-only checksum audit: no files will be copied or removed.'; fi
+    if ((CHECKSUM || VERIFY_ONLY)); then echo 'Comparison: full content checksums (slow).'; else echo 'Comparison: file size and modification time (fast).'; fi
     if ((MIRROR)); then echo 'Mode: EXACT MIRROR (destination-only files archived and removed).'; else echo 'Mode: KEEP (no destination-only files deleted).'; fi
     if ((USE_EXCLUDES)); then echo 'Coverage: previous exclusion patterns.'; else echo 'Coverage: all files, including hidden files.'; fi
     open_drive || return 0
     cd -- "$MOUNT" # hold mount busy for normal unmount while transferring
+    heading 'Safety checks (file metadata only)'
     preflight; make_flags
     mkdir -p -- "$LOGS"; check_dir "$LOGS"
     preview=$(mktemp "$LOGS/$direction-preview-XXXXXXXX.log")
     printf '\nSelected folders:\n'; printf '  %s\n' "${SELECTED[@]}"
     printf 'Source: %s\nDestination: %s\nRecovery: %s\n' "$SRC" "$DST" "$RECOVERY"
     echo 'Close editors and pause other sync tools. Preview performs no document writes.'
-    run_plan "$preview"; cat "$preview"; plan_space "$preview"
+    heading 'Live preview'
+    run_plan "$preview"
     printf '\nPreview log: %s\n' "$preview"
+    if ((VERIFY_ONLY)); then
+        local differences; differences=$(plan_items "$preview" | awk '!/^--- / {n++} END {print n+0}') || die 'Cannot read audit results.'
+        if ((differences)); then
+            echo 'AUDIT: differences found in selected source files or metadata; see preview log. No documents changed.'
+        else
+            echo 'AUDIT: no differences detected in selected source files. Destination-only files are not checked.'
+        fi
+        offer_lock; return 0
+    fi
+    plan_space "$preview"
     if ((MIRROR)); then phrase="MIRROR ${direction^^}"; else phrase="${direction^^}"; fi
     if [[ $direction == restore ]]; then echo 'WARNING: restore may overwrite newer NVMe files. Displaced files are archived.'; fi
     echo 'Review all changed and *deleting entries; keep mode can also overwrite files.'
     if ! confirm "$phrase"; then echo 'Cancelled; no documents changed.'; offer_lock; return 0; fi
-    preflight
-    recheck=$(mktemp "$LOGS/$direction-recheck-XXXXXXXX.log")
-    run_plan "$recheck"; plan_space "$recheck"
-    if ! cmp -s <(plan_items "$preview") <(plan_items "$recheck"); then die "Plan changed after confirmation; no transfer started. Review $recheck and rerun."; fi
+    # Revalidate identities, selected paths, mounts, and free space.
+    # The preview is not a snapshot: close editors and other sync processes.
+    if ((MIRROR)); then
+        heading 'Rechecking exact mirror before deletion'
+        preflight
+        local recheck; recheck=$(mktemp "$LOGS/$direction-recheck-XXXXXXXX.log")
+        run_plan "$recheck"
+        if ! cmp -s <(plan_items "$preview") <(plan_items "$recheck"); then
+            die "Mirror plan changed; no transfer started. Review $recheck and rerun."
+        fi
+        plan_space "$recheck"
+    else
+        preflight shallow
+        plan_space "$preview"
+    fi
     verify_mount
     mkdir -p -- "$RECOVERY"; check_dir "$RECOVERY"
     run=$(mktemp -d "$RECOVERY/$(date +%Y%m%d-%H%M%S)-XXXXXXXX")
     log=$(mktemp "$LOGS/$direction-apply-XXXXXXXX.log")
     printf 'Direction: %s\nSource: %s\nDestination: %s\nRecovery: %s\nMirror: %s\nExclusions: %s\n' "$direction" "$SRC" "$DST" "$run" "$MIRROR" "$USE_EXCLUDES" > "$log"
+    printf 'Checksum mode: %s\n' "$CHECKSUM" >> "$log"
     printf 'Selected: %s\n' "${SELECTED[@]}" >> "$log"
     printf 'Recovery: %s\nLog: %s\n' "$run" "$log"
     transfer_apply "$log" "$run"
-    heading 'Post-transfer checksum verification'
-    transfer_verify "$log"
-    printf 'Verified at %s\n' "$(date -Is)" >> "$log"
-    echo 'SUCCESS: selected files verified against the source. No source files were removed.'
+    if ((CHECKSUM)); then
+        heading 'Post-transfer checksum verification'
+        transfer_verify "$log"
+        printf 'Full checksum verification at %s\n' "$(date -Is)" >> "$log"
+        echo 'SUCCESS: transfer and full checksum verification completed. No source files were removed.'
+    else
+        printf 'Transfer completed at %s (normal rsync integrity checks; no full-tree checksum audit)\n' "$(date -Is)" >> "$log"
+        echo 'SUCCESS: rsync completed and destination filesystem flushed. No source files were removed.'
+    fi
     printf 'Recovery: %s\nLog: %s\n' "$run" "$log"
     offer_lock
 }
@@ -385,7 +412,7 @@ recovery_browse() {
     if [[ $root == "$DISK_RECOVERY" ]]; then offer_lock; fi
 }
 usage() { cat <<'HELP'
-Local Documents Sync 2.1
+Local Documents Sync 2.2
   local-docs-sync                 Interactive menu
   local-docs-sync --backup        Guided backup (mandatory preview)
   local-docs-sync --restore       Guided restore (mandatory preview)
@@ -395,14 +422,17 @@ Local Documents Sync 2.1
   local-docs-sync --register DEV  Register an already encrypted/mounted partition
   local-docs-sync --backup --mirror   Advanced: exact mirror (extra confirmation)
   local-docs-sync --restore --mirror  Advanced: exact mirror (extra confirmation)
+  local-docs-sync --verify        Read-only full checksum audit (NVMe -> SSD)
+  Add --checksum to backup/restore for full comparison and post-transfer audit.
   Add --exclude to either direction to use the previous exclusion patterns.
-  Default: keep destination-only files and include all files.
+  Edit the FOLDERS array at the top of this executable to change the folder list.
+  Default: size/time comparison, no deletion, all files including hidden files.
   local-docs-sync --help          This help
 No formatting, unattended apply, automatic recovery pruning or server access.
 HELP
 }
 main() {
-    case ${1:-} in --help|-h) usage; return;; --version) echo 'local-docs-sync 2.1'; return;; esac
+    case ${1:-} in --help|-h) usage; return;; --version) echo 'local-docs-sync 2.2'; return;; esac
     [[ $EUID != 0 ]] || die 'Run as normal desktop user, not sudo.'
     need rsync lsblk findmnt flock readlink realpath sudo cryptsetup mount umount install python3 awk cmp df sync mktemp grep find
     rsync --mkpath --version >/dev/null || die 'rsync 3.2.3 or newer is required.'
@@ -421,10 +451,11 @@ main() {
         --status) [[ $# == 1 ]] || die 'Unexpected arguments.'; status_drive; return;;
         --unlock) [[ $# == 1 ]] || die 'Unexpected arguments.'; open_drive || true; return;;
         --lock) [[ $# == 1 ]] || die 'Unexpected arguments.'; close_drive; return;;
+        --verify) [[ $# == 1 ]] || die 'Unexpected arguments.'; VERIFY_ONLY=1; transfer_flow backup; return;;
         --backup|--restore)
             local direction=${1#--}; shift
             while (($#)); do
-                case $1 in --mirror) MIRROR=1;; --exclude) USE_EXCLUDES=1;; *) die "Unknown transfer option: $1";; esac
+                case $1 in --mirror) MIRROR=1;; --exclude) USE_EXCLUDES=1;; --checksum) CHECKSUM=1;; *) die "Unknown transfer option: $1";; esac
                 shift
             done
             transfer_flow "$direction"; return;;
@@ -434,12 +465,12 @@ main() {
     load_identity
     local action
     while true; do
-        heading 'LOCAL DOCUMENTS SYNC 2.1'
-        action=$(menu 'Choose an operation' 'Backup: NVMe -> internal drive' 'Restore: internal drive -> NVMe' 'Manage configured folders' 'Drive status and space' 'Browse recovery history' 'Unmount and lock drive' 'Exit') || action=Exit
+        heading 'LOCAL DOCUMENTS SYNC 2.2'
+        action=$(menu 'Choose an operation' 'Backup: NVMe -> internal drive' 'Restore: internal drive -> NVMe' 'Verify backup (full checksum, read only)' 'Drive status and space' 'Browse recovery history' 'Unmount and lock drive' 'Exit') || action=Exit
         case $action in
             'Backup: NVMe -> internal drive') transfer_flow backup;;
             'Restore: internal drive -> NVMe') transfer_flow restore;;
-            'Manage configured folders') manage_folders;;
+            'Verify backup (full checksum, read only)') VERIFY_ONLY=1; transfer_flow backup; VERIFY_ONLY=0;;
             'Drive status and space') status_drive;;
             'Browse recovery history') recovery_browse;;
             'Unmount and lock drive') close_drive;;
