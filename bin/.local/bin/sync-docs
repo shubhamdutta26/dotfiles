@@ -7,7 +7,7 @@
 # SAFETY:
 #   - Only the selected destination is mirrored; the source is never deleted.
 #   - Every operation begins with a dry run.
-#   - Live changes require explicit confirmation after a successful preview.
+#   - Live changes require an explicit Apply choice or flag and a successful preview.
 #   - Replaced/deleted destination files are backed up by rsync as before.
 #   - The original backup and restore transfer engines run in isolated subshells.
 
@@ -212,7 +212,7 @@ run_backup() (
     REMOTE_DIR="${REMOTE_DIR%/}/"
     REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
 
-    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')"
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$_${run_sequence}_${RANDOM}_${RANDOM}"
     # Keep the dry-run log distinct from the live log, even in the same second.
     if [ "$MODE" = "dry-run" ]; then
         LOG_FILE="$LOG_DIR/backup_documents_${RUN_STAMP}_dry-run.log"
@@ -417,7 +417,7 @@ run_backup() (
     if [ "$MODE" = "apply" ]; then
         if ! ssh "${SSH_OPTS[@]}" \
             "$REMOTE" \
-            "mkdir -p '$REMOTE_BACKUP_DIR' && test -d '$REMOTE_BACKUP_DIR' && test -w '$REMOTE_BACKUP_DIR'"
+            "mkdir -p '$REMOTE_BACKUP_ROOT' && mkdir -m 700 '$REMOTE_BACKUP_DIR' && test -d '$REMOTE_BACKUP_DIR' && test -w '$REMOTE_BACKUP_DIR'"
         then
             fail "Could not create or write remote recovery directory: $REMOTE_BACKUP_DIR"
         fi
@@ -525,7 +525,7 @@ run_restore() (
     REMOTE_DIR="${REMOTE_DIR%/}/"
     REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
 
-    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')"
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$_${run_sequence}_${RANDOM}_${RANDOM}"
     # Keep the dry-run log distinct from the live log, even in the same second.
     if [ "$MODE" = "dry-run" ]; then
         LOG_FILE="$LOG_DIR/restore_documents_${RUN_STAMP}_dry-run.log"
@@ -678,7 +678,7 @@ run_restore() (
     # -----------------------------------------------------------------------------
 
     if [ "$MODE" = "apply" ]; then
-        mkdir -p "$BACKUP_DIR" || fail "Could not create recovery directory: $BACKUP_DIR"
+        mkdir -p "$BACKUP_ROOT" && mkdir -m 700 "$BACKUP_DIR" || fail "Could not create recovery directory: $BACKUP_DIR"
         ui_section "Recovery"
         ui_kv "Local path" "$BACKUP_DIR"
     else
@@ -771,76 +771,119 @@ run_restore() (
 )
 
 # -----------------------------------------------------------------------------
-# INTERACTIVE CONTROLLER
+# OPERATION CONTROLLER (INTERACTIVE AND COMMAND LINE)
 # -----------------------------------------------------------------------------
 
 usage() {
-    printf '%s\n' "Usage: $0" "       $0 --help" \
-        'Choose backup or restore, then preview only or preview and apply.' \
-        'A live mirror always requires a successful dry run and typed confirmation.'
+    printf '%s\n' "Usage: $0" \
+        "       $0 --backup|--restore [--apply]" \
+        "       $0 --help" \
+        'Aliases: --b/-b, --r/-r, --a/-a (apply).' \
+        'Without --apply, command-line operations are dry runs.' \
+        'Apply always runs a successful preview first; no further confirmation.'
 }
 
+# Parse every argument before any SSH or rsync calls. No abbreviations beyond
+# the documented aliases, duplicate flags, or implicit live mode.
+parse_cli() {
+    operation=""
+    requested_mode=dry-run
+    apply_seen=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --backup|-b|--b)
+                [ -z "$operation" ] || fail 'Specify exactly one operation.' 2
+                operation=backup ;;
+            --restore|-r|--r)
+                [ -z "$operation" ] || fail 'Specify exactly one operation.' 2
+                operation=restore ;;
+            --apply|-a|--a)
+                [ "$apply_seen" -eq 0 ] || fail 'Duplicate apply flag.' 2
+                apply_seen=1
+                requested_mode=apply ;;
+            *) usage >&2; fail "Unknown argument: $1" 2 ;;
+        esac
+        shift
+    done
+    [ -n "$operation" ] || fail 'Specify --backup or --restore.' 2
+}
+
+# The choice of Apply (or the explicit --apply flag) authorizes the live run.
+# A successful preview, including logging, is still mandatory for every apply.
+execute_operation() {
+    case "$operation" in
+        backup) runner=run_backup ;;
+        restore) runner=run_restore ;;
+        *) fail 'Invalid operation.' 2 ;;
+    esac
+    run_sequence=$((run_sequence + 1))
+    # Never let SSH or rsync consume menu responses or prompt for input.
+    "$runner" dry-run </dev/null
+    preview_status=$?
+    if [ "$preview_status" -ne 0 ]; then
+        ui_fail_line 'Preview failed (including possible logging failure). Live synchronization blocked.'
+        return "$preview_status"
+    fi
+    if [ "$requested_mode" = dry-run ]; then
+        printf '\nPreview only. No live synchronization performed.\n'
+        return 0
+    fi
+
+    printf '\n%s%sAPPLYING %s%s\n' "$BOLD" "$YELLOW" "$operation" "$RESET"
+    ui_warn 'Live mirror: destination-only items may be removed; rsync recovery backups remain enabled.'
+    ui_warn 'The live run rescans both sides; changes since the preview may differ.'
+    "$runner" apply </dev/null
+    return $?
+}
+
+run_sequence=0
 case "${1:-}" in
     -h|--help) [ "$#" -eq 1 ] || fail 'Unexpected extra arguments.' 2; usage; exit 0 ;;
 esac
-[ "$#" -eq 0 ] || { usage >&2; fail 'Use the interactive menu; direct apply is disabled.' 2; }
-
-printf '\n%s%sDOCUMENT SYNC%s\n' "$BOLD" "$CYAN" "$RESET"
-ui_rule
-ui_kv 'Local' "$LOCAL_DIR"
-ui_kv 'Server' "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
-printf '\n  1) Backup  — local Documents -> server\n'
-printf '  2) Restore — server -> local Documents\n'
-printf '  0) Exit\n\n'
-if ! IFS= read -r -p 'Choose operation [1/2/0]: ' choice; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-case "$choice" in
-    1) operation=backup; runner=run_backup; confirmation=BACKUP
-       sync_source="$LOCAL_DIR"; sync_destination="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
-       deletion_warning='Server-only files may be removed from the server mirror.' ;;
-    2) operation=restore; runner=run_restore; confirmation=RESTORE
-       sync_source="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"; sync_destination="$LOCAL_DIR"
-       deletion_warning='Local-only files may be removed from your Documents folder.' ;;
-    0|q|Q|'') printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
-    *) fail 'Invalid operation. No synchronization performed.' 2 ;;
-esac
-printf '\n  1) Dry run only (safe preview; default)\n'
-printf '  2) Apply (preview first, then request confirmation)\n'
-printf '  0) Cancel\n\n'
-if ! IFS= read -r -p 'Choose mode [1/2/0, default 1]: ' choice; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-case "$choice" in
-    1|'') requested_mode=dry-run ;;
-    2) requested_mode=apply ;;
-    0|q|Q) printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
-    *) fail 'Invalid mode. No synchronization performed.' 2 ;;
-esac
-
-# Never allow SSH or rsync to consume responses intended for the menu.
-"$runner" dry-run </dev/null
-preview_status=$?
-if [ "$preview_status" -ne 0 ]; then
-    ui_fail_line 'Preview failed (including possible logging failure). Live synchronization blocked.'
-    exit "$preview_status"
-fi
-if [ "$requested_mode" = dry-run ]; then
-    printf '\nPreview only. No live synchronization performed.\n'
-    exit 0
+if [ "$#" -gt 0 ]; then
+    parse_cli "$@"
+    execute_operation
+    exit $?
 fi
 
-printf '\n%s%sLIVE %s CONFIRMATION%s\n' "$BOLD" "$YELLOW" "$confirmation" "$RESET"
-ui_rule
-ui_kv 'Source' "$sync_source"
-ui_kv 'Destination' "$sync_destination"
-ui_warn "$deletion_warning"
-ui_warn 'Review the preview, especially every *deleting entry.'
-ui_warn 'The live run rescans the source and destination; changes since the preview may differ.'
-printf '\nType %s exactly to apply, or press Enter to cancel: ' "$confirmation"
-if ! IFS= read -r answer || [ "$answer" != "$confirmation" ]; then
-    printf '\nCancelled. No live synchronization performed.\n'; exit 0
-fi
+# Interactive mode: previews return to the operation menu. Only an apply
+# attempt (successful or failed), explicit Exit, or EOF ends the session.
+last_status=0
+while :; do
+    printf '\n%s%sDOCUMENT SYNC%s\n' "$BOLD" "$CYAN" "$RESET"
+    ui_rule
+    ui_kv 'Local' "$LOCAL_DIR"
+    ui_kv 'Server' "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
+  printf '\n  1) Backup (~/Documents to Home server)\n'
+  printf '  2) Restore (Home server to ~/Documents)\n'
+    printf '  0) Exit\n\n'
+    printf 'Choose operation [1/2/0]: '
+    if ! IFS= read -r choice; then
+        printf '\nExiting.\n'; exit "$last_status"
+    fi
+    case "$choice" in
+        1) operation=backup ;;
+        2) operation=restore ;;
+        0|q|Q|'') printf '\nExiting.\n'; exit "$last_status" ;;
+        *) ui_fail_line 'Invalid operation.'; last_status=2; continue ;;
+    esac
 
-"$runner" apply </dev/null
-exit $?
+    printf '\n  1) Dry run only (default)\n'
+    printf '  2) Apply (live mirror)\n'
+    printf '  0) Return to operation menu\n\n'
+    printf 'Choose mode [1/2/0, default 1]: '
+    if ! IFS= read -r choice; then
+        printf '\nExiting.\n'; exit "$last_status"
+    fi
+    case "$choice" in
+        1|'') requested_mode=dry-run ;;
+        2) requested_mode=apply ;;
+        0|q|Q) continue ;;
+        *) ui_fail_line 'Invalid mode.'; last_status=2; continue ;;
+    esac
+    execute_operation
+    last_status=$?
+    if [ "$requested_mode" = apply ]; then
+        exit "$last_status"
+    fi
+done
