@@ -1,7 +1,5 @@
 -- global options
 
-local animals = require('misc.style').animals
-
 DefaultConcealLevel = 0
 FullConcealLevel = 3
 
@@ -64,29 +62,12 @@ vim.opt.completeopt = 'menuone,noinsert'
 -- global statusline
 vim.opt.laststatus = 3
 
-vim.cmd [[
-let g:currentmode={
-       \ 'n'  : '%#String# NORMAL ',
-       \ 'v'  : '%#Search# VISUAL ',
-       \ 's'  : '%#ModeMsg# VISUAL ',
-       \ "\<C-V>" : '%#Title# V·Block ',
-       \ 'V'  : '%#IncSearch# V·Line ',
-       \ 'Rv' : '%#String# V·Replace ',
-       \ 'i'  : '%#ModeMsg# INSERT ',
-       \ 'R'  : '%#Substitute# R ',
-       \ 'c'  : '%#CurSearch# Command ',
-       \ 't'  : '%#ModeMsg# TERM ',
-       \}
-]]
+-- The statusline itself is configured in plugins/modern-ui.lua.
 
-math.randomseed(os.time())
-local i = math.random(#animals)
-vim.opt.statusline = '%{%g:currentmode[mode()]%} %{%reg_recording()%} %* %t | %y | %* %= c:%c l:%l/%L %p%% %#NonText# '
-  .. animals[i]
-  .. ' %*'
-
--- hide cmdline when not used
+-- Keep native messages and command completion; Noice draws the command popup.
 vim.opt.cmdheight = 1
+vim.opt.wildmenu = true
+vim.opt.wildoptions:append 'pum'
 
 -- split right and below by default
 vim.opt.splitbelow = true
@@ -95,8 +76,8 @@ vim.opt.splitright = true
 --tabline
 vim.opt.showtabline = 1
 
---windowline
-vim.opt.winbar = '%f'
+-- The active filename is displayed in the statusline.
+vim.opt.winbar = ''
 
 -- don't continue comments automagically
 vim.opt.formatoptions:remove 'c'

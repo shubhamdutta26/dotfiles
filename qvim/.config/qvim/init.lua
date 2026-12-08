@@ -23,38 +23,4 @@ vim.api.nvim_create_autocmd('FileType', {
 })
 
 
-local use_minimal_default_colors = false
-
-if use_minimal_default_colors then
-  vim.cmd.colorscheme 'default'
-
-  -- reload colors module if it was already loaded
-  local mod = 'utils.colors'
-  if package.loaded[mod] then
-    package.loaded[mod] = nil
-  end
-
-  require(mod)
-else
-  vim.cmd.colorscheme 'kanagawa'
-end
-
--- transparent background if needed
-vim.cmd [[
-  highlight Normal guibg=none
-  highlight NonText guibg=none
-  highlight Normal ctermbg=none
-  highlight NonText ctermbg=none
-  highlight ColorColumn ctermbg=none
-  highlight ColorColumn guibg=none
-  highlight SignColumn ctermbg=none
-  highlight SignColumn guibg=none
-  highlight LineNr ctermbg=none
-  highlight LineNr guibg=none
-  highlight CursorLine ctermbg=none
-  highlight CursorLine guibg=none
-  highlight CursorLineNr ctermbg=none
-  highlight CursorLineNr ctermbg=none
-  highlight CursorLineNr guibg=none
-]]
-
+require('config.system-theme').start()
