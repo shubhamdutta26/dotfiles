@@ -35,6 +35,24 @@ nvim() {
     fi
 }
 
+unalias qvim 2>/dev/null || true
+
+qvim() {
+    local args=()
+    local quarto_type="typst"
+
+    for arg in "$@"; do
+        case "$arg" in
+            --revealjs) quarto_type="revealjs" ;;
+            --typst)    quarto_type="typst" ;;
+            *)          args+=("$arg") ;;
+        esac
+    done
+
+    NVIM_APPNAME=qvim QUARTO_TYPE="$quarto_type" \
+        command nvim "${args[@]}"
+}
+
 eval $(keychain --quiet --eval ~/.ssh/id_ed25519)
 export PATH="$HOME/.cargo/bin:$PATH"
 

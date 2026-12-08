@@ -23,6 +23,9 @@ local cmap = function(key, effect, desc)
   vim.keymap.set('c', key, effect, { silent = true, noremap = true, desc = desc })
 end
 
+-- Escape insert mode without reaching for Escape.
+imap('jj', '<Esc>', 'Exit insert mode')
+
 -- select last paste
 nmap('gV', '`[v`]')
 
