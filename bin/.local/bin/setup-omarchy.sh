@@ -118,7 +118,9 @@ install_packages \
     texlive-fontsrecommended \
     texlive-latexrecommended \
     texlive-latexextra \
-    texlive-plaingeneric
+    texlive-plaingeneric \
+    texlive-luatex \
+    texlive-fontsextra
 
 # Install the Posit Air formatter for R.
 if command -v air >/dev/null 2>&1; then
