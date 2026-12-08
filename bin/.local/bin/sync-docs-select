@@ -8,7 +8,7 @@
 #   - Only selected folder trees are mirrored; other files are excluded.
 #   - The source is never deleted; parent directory metadata may be synchronized.
 #   - Every operation begins with a dry run.
-#   - Live changes require explicit confirmation after a successful preview.
+#   - Live changes require an explicit Apply choice or flag and a successful preview.
 #   - Replaced/deleted destination files are backed up by rsync as before.
 #   - The original backup and restore transfer engines run in isolated subshells.
 
@@ -226,7 +226,7 @@ run_backup() (
     REMOTE_DIR="${REMOTE_DIR%/}/"
     REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
 
-    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$"
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$_${run_sequence}_${RANDOM}_${RANDOM}"
     LOG_FILE="$LOG_DIR/backup_documents_select_${RUN_STAMP}_${MODE}.log"
 
     mkdir -p "$LOG_DIR" || fail "Could not create log directory: $LOG_DIR"
@@ -465,7 +465,7 @@ run_backup() (
     if [ "$MODE" = "apply" ]; then
         if ! ssh "${SSH_OPTS[@]}" \
             "$REMOTE" \
-            "mkdir -p '$REMOTE_BACKUP_DIR' && test -d '$REMOTE_BACKUP_DIR' && test -w '$REMOTE_BACKUP_DIR'"
+            "mkdir -p '$REMOTE_BACKUP_ROOT' && mkdir -m 700 '$REMOTE_BACKUP_DIR' && test -d '$REMOTE_BACKUP_DIR' && test -w '$REMOTE_BACKUP_DIR'"
         then
             fail "Could not create or write remote recovery directory: $REMOTE_BACKUP_DIR"
         fi
@@ -574,7 +574,7 @@ run_restore() (
     REMOTE_DIR="${REMOTE_DIR%/}/"
     REMOTE="${REMOTE_USER}@${REMOTE_HOST}"
 
-    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$"
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')_$$_${run_sequence}_${RANDOM}_${RANDOM}"
     LOG_FILE="$LOG_DIR/restore_documents_select_${RUN_STAMP}_${MODE}.log"
     BACKUP_DIR="$BACKUP_ROOT/$RUN_STAMP"
 
@@ -765,7 +765,7 @@ run_restore() (
     # -----------------------------------------------------------------------------
 
     if [ "$MODE" = "apply" ]; then
-        mkdir -p "$BACKUP_DIR" || fail "Could not create recovery directory: $BACKUP_DIR"
+        mkdir -p "$BACKUP_ROOT" && mkdir -m 700 "$BACKUP_DIR" || fail "Could not create recovery directory: $BACKUP_DIR"
         ui_section "Recovery"
         ui_kv "Local path" "$BACKUP_DIR"
     else
@@ -859,74 +859,50 @@ run_restore() (
 )
 
 # -----------------------------------------------------------------------------
-# INTERACTIVE CONTROLLER
+# OPERATION CONTROLLER (INTERACTIVE AND COMMAND LINE)
 # -----------------------------------------------------------------------------
 
 usage() {
-    printf '%s\n' "Usage: $0" "       $0 --help" \
-        'Choose backup or restore, select configured folders, then preview or apply.' \
-        'A live mirror always requires a successful dry run and typed confirmation.'
+    printf '%s\n' "Usage: $0" \
+        "       $0 --backup|--restore --folders '1 3' [--apply]" \
+        "       $0 --backup|--restore --all [--apply]" \
+        "       $0 --list-folders" "       $0 --help" \
+        'Aliases: --b/-b, --r/-r, --a/-a (apply).' \
+        'Without --apply, command-line operations are dry runs.' \
+        'Apply always runs a successful preview first; no further confirmation.' \
+        'Command-line folder selection is mandatory; --all must be explicit.'
 }
 
-case "${1:-}" in
-    -h|--help) [ "$#" -eq 1 ] || fail 'Unexpected extra arguments.' 2; usage; exit 0 ;;
-esac
-[ "$#" -eq 0 ] || { usage >&2; fail 'Use the interactive menu; direct apply is disabled.' 2; }
+# Validate literal configured paths and map explicit folder numbers to them.
+validate_available_paths() {
+    [ "${#AVAILABLE_PATHS[@]}" -gt 0 ] || fail 'No folders configured.' 2
+    for path in "${AVAILABLE_PATHS[@]}"; do
+        case "$path" in
+            ''|/*|*/|*//*|*"'"*|*'*'*|*'?'*|*'['*|*']'*|*'\'*|*$'\n'*|*$'\r'*)
+                fail "Unsafe configured folder: $path" 2 ;;
+        esac
+        case "/$path/" in
+            */./*|*/../*) fail "Unsafe configured folder: $path" 2 ;;
+        esac
+    done
+}
 
-printf '\n%s%sSELECTIVE DOCUMENT SYNC%s\n' "$BOLD" "$CYAN" "$RESET"
-ui_rule
-ui_kv 'Local' "$LOCAL_DIR"
-ui_kv 'Server' "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
-printf '\n  1) Backup  — local Documents -> server\n'
-printf '  2) Restore — server -> local Documents\n'
-printf '  0) Exit\n\n'
-if ! IFS= read -r -p 'Choose operation [1/2/0]: ' choice; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-case "$choice" in
-    1) operation=backup; runner=run_backup; confirmation=BACKUP
-       sync_source="$LOCAL_DIR"; sync_destination="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
-       deletion_warning='Server-only files within selected folders may be removed.' ;;
-    2) operation=restore; runner=run_restore; confirmation=RESTORE
-       sync_source="$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"; sync_destination="$LOCAL_DIR"
-       deletion_warning='Local-only files within selected folders may be removed.' ;;
-    0|q|Q|'') printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
-    *) fail 'Invalid operation. No synchronization performed.' 2 ;;
-esac
-# Select literal configured paths by number, never by shell expression or glob.
-# No implicit "all" on empty input. Both passes use the identical selected array.
-[ "${#AVAILABLE_PATHS[@]}" -gt 0 ] || fail 'No folders configured.' 2
-for path in "${AVAILABLE_PATHS[@]}"; do
-    case "$path" in
-        ''|/*|*/|*//*|*"'"*|*'*'*|*'?'*|*'['*|*']'*|*'\'*|*$'\n'*|*$'\r'*)
-            fail "Unsafe configured folder: $path" 2 ;;
-    esac
-    case "/$path/" in
-        */./*|*/../*) fail "Unsafe configured folder: $path" 2 ;;
-    esac
-done
-printf '\n%sAvailable folders%s\n' "$BOLD" "$RESET"
-for ((i=0; i<${#AVAILABLE_PATHS[@]}; i++)); do
-    printf '  %2d) %s\n' "$((i+1))" "${AVAILABLE_PATHS[i]}"
-done
-printf '   a) All configured folders\n   0) Cancel\n\n'
-printf 'Choose folder numbers separated by spaces (e.g. 1 3 5), or a for all: '
-if ! IFS=' ' read -r -a folder_choices; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-if [ "${#folder_choices[@]}" -eq 0 ]; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-SYNC_PATHS=()
-if [ "${#folder_choices[@]}" -eq 1 ]; then
-    case "${folder_choices[0]}" in
-        0|q|Q) printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
-        a|A) SYNC_PATHS=("${AVAILABLE_PATHS[@]}") ;;
-    esac
-fi
-if [ "${#SYNC_PATHS[@]}" -eq 0 ]; then
+list_folders() {
+    printf '\n%sAvailable folders%s\n' "$BOLD" "$RESET"
+    for ((i=0; i<${#AVAILABLE_PATHS[@]}; i++)); do
+        printf '  %2d) %s\n' "$((i+1))" "${AVAILABLE_PATHS[i]}"
+    done
+}
+
+select_folders() {
+    SYNC_PATHS=()
+    if [ "$#" -eq 1 ] && { [ "$1" = a ] || [ "$1" = A ]; }; then
+        SYNC_PATHS=("${AVAILABLE_PATHS[@]}")
+        return 0
+    fi
+    [ "$#" -gt 0 ] || { ui_fail_line 'No folders selected.'; return 2; }
     chosen_numbers=()
-    for token in "${folder_choices[@]}"; do
+    for token in "$@"; do
         matched=0
         for ((i=0; i<${#AVAILABLE_PATHS[@]}; i++)); do
             # Compare as strings; never evaluate user input as arithmetic.
@@ -943,51 +919,157 @@ if [ "${#SYNC_PATHS[@]}" -eq 0 ]; then
                 break
             fi
         done
-        [ "$matched" -eq 1 ] || fail "Invalid folder selection: $token. Nothing synchronized." 2
+        if [ "$matched" -ne 1 ]; then
+            ui_fail_line "Invalid folder selection: $token. Nothing synchronized."
+            SYNC_PATHS=()
+            return 2
+        fi
     done
-fi
-[ "${#SYNC_PATHS[@]}" -gt 0 ] || fail 'No folders selected.' 2
-printf '\n%sSelected folders:%s\n' "$BOLD" "$RESET"
-printf '  %s\n' "${SYNC_PATHS[@]}"
+    [ "${#SYNC_PATHS[@]}" -gt 0 ]
+}
 
-printf '\n  1) Dry run only (safe preview; default)\n'
-printf '  2) Apply (preview first, then request confirmation)\n'
-printf '  0) Cancel\n\n'
-if ! IFS= read -r -p 'Choose mode [1/2/0, default 1]: ' choice; then
-    printf '\nCancelled. No synchronization performed.\n'; exit 0
-fi
-case "$choice" in
-    1|'') requested_mode=dry-run ;;
-    2) requested_mode=apply ;;
-    0|q|Q) printf 'Cancelled. No synchronization performed.\n'; exit 0 ;;
-    *) fail 'Invalid mode. No synchronization performed.' 2 ;;
+# Parse every argument before any SSH or rsync calls. No abbreviations beyond
+# the documented aliases, duplicate flags, or implicit live mode.
+parse_cli() {
+    operation=""
+    requested_mode=dry-run
+    apply_seen=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --backup|-b|--b)
+                [ -z "$operation" ] || fail 'Specify exactly one operation.' 2
+                operation=backup ;;
+            --restore|-r|--r)
+                [ -z "$operation" ] || fail 'Specify exactly one operation.' 2
+                operation=restore ;;
+            --apply|-a|--a)
+                [ "$apply_seen" -eq 0 ] || fail 'Duplicate apply flag.' 2
+                apply_seen=1
+                requested_mode=apply ;;
+            --folders)
+                [ -z "$selection_kind" ] || fail 'Specify folder selection only once.' 2
+                [ "$#" -ge 2 ] || fail '--folders requires a quoted list of folder numbers.' 2
+                selection_kind=numbers
+                shift
+                # Split only on spaces; never use eval or glob expansion.
+                IFS=' ' read -r -a folder_choices <<< "$1"
+                case "$1" in
+                    *$'\n'*|*$'\r'*) fail 'Invalid folder list.' 2 ;;
+                esac
+                for token in "${folder_choices[@]}"; do
+                    case "$token" in ''|*[!0-9]*) fail 'Use folder numbers with --folders, or --all.' 2 ;; esac
+                done ;;
+            --all)
+                [ -z "$selection_kind" ] || fail 'Specify folder selection only once.' 2
+                selection_kind=all
+                folder_choices=(a) ;;
+            *) usage >&2; fail "Unknown argument: $1" 2 ;;
+        esac
+        shift
+    done
+    [ -n "$operation" ] || fail 'Specify --backup or --restore.' 2
+    [ -n "$selection_kind" ] || fail 'Specify --folders or --all (see --list-folders).' 2
+    select_folders "${folder_choices[@]}" || exit 2
+}
+
+# The choice of Apply (or the explicit --apply flag) authorizes the live run.
+# A successful preview, including logging, is still mandatory for every apply.
+execute_operation() {
+    case "$operation" in
+        backup) runner=run_backup ;;
+        restore) runner=run_restore ;;
+        *) fail 'Invalid operation.' 2 ;;
+    esac
+    run_sequence=$((run_sequence + 1))
+    # Never let SSH or rsync consume menu responses or prompt for input.
+    "$runner" dry-run </dev/null
+    preview_status=$?
+    if [ "$preview_status" -ne 0 ]; then
+        ui_fail_line 'Preview failed (including possible logging failure). Live synchronization blocked.'
+        return "$preview_status"
+    fi
+    if [ "$requested_mode" = dry-run ]; then
+        printf '\nPreview only. No live synchronization performed.\n'
+        return 0
+    fi
+
+    printf '\n%s%sAPPLYING %s%s\n' "$BOLD" "$YELLOW" "$operation" "$RESET"
+    ui_warn 'Live mirror: destination-only items may be removed; rsync recovery backups remain enabled.'
+    ui_warn 'The live run rescans both sides; changes since the preview may differ.'
+    "$runner" apply </dev/null
+    return $?
+}
+
+run_sequence=0
+case "${1:-}" in
+    -h|--help) [ "$#" -eq 1 ] || fail 'Unexpected extra arguments.' 2; usage; exit 0 ;;
+    --list-folders) [ "$#" -eq 1 ] || fail 'Unexpected extra arguments.' 2
+        validate_available_paths; list_folders; exit 0 ;;
 esac
-
-# Never allow SSH or rsync to consume responses intended for the menu.
-"$runner" dry-run </dev/null
-preview_status=$?
-if [ "$preview_status" -ne 0 ]; then
-    ui_fail_line 'Preview failed (including possible logging failure). Live synchronization blocked.'
-    exit "$preview_status"
-fi
-if [ "$requested_mode" = dry-run ]; then
-    printf '\nPreview only. No live synchronization performed.\n'
-    exit 0
+validate_available_paths
+if [ "$#" -gt 0 ]; then
+    selection_kind=""
+    folder_choices=()
+    parse_cli "$@"
+    execute_operation
+    exit $?
 fi
 
-printf '\n%s%sLIVE %s CONFIRMATION%s\n' "$BOLD" "$YELLOW" "$confirmation" "$RESET"
-ui_rule
-ui_kv 'Source' "$sync_source"
-ui_kv 'Destination' "$sync_destination"
-printf '  Selected folders:\n'
-printf '    %s\n' "${SYNC_PATHS[@]}"
-ui_warn "$deletion_warning"
-ui_warn 'Review the preview, especially every *deleting entry.'
-ui_warn 'The live run rescans the source and destination; changes since the preview may differ.'
-printf '\nType %s exactly to apply, or press Enter to cancel: ' "$confirmation"
-if ! IFS= read -r answer || [ "$answer" != "$confirmation" ]; then
-    printf '\nCancelled. No live synchronization performed.\n'; exit 0
-fi
+# Interactive mode: previews return to the operation menu. Only an apply
+# attempt (successful or failed), explicit Exit, or EOF ends the session.
+last_status=0
+while :; do
+    printf '\n%s%sSELECTIVE DOCUMENT SYNC%s\n' "$BOLD" "$CYAN" "$RESET"
+    ui_rule
+    ui_kv 'Local' "$LOCAL_DIR"
+    ui_kv 'Server' "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR"
+    printf '\n  1) Backup  — local Documents -> server\n'
+    printf '  2) Restore — server -> local Documents\n'
+    printf '  0) Exit\n\n'
+    printf 'Choose operation [1/2/0]: '
+    if ! IFS= read -r choice; then
+        printf '\nExiting.\n'; exit "$last_status"
+    fi
+    case "$choice" in
+        1) operation=backup ;;
+        2) operation=restore ;;
+        0|q|Q|'') printf '\nExiting.\n'; exit "$last_status" ;;
+        *) ui_fail_line 'Invalid operation.'; last_status=2; continue ;;
+    esac
+    list_folders
+    printf '   a) All configured folders\n   0) Cancel\n\n'
+    printf 'Choose folder numbers separated by spaces (e.g. 1 3 5), or a for all: '
+    if ! IFS=' ' read -r -a folder_choices; then
+        printf '\nExiting.\n'; exit "$last_status"
+    fi
+    if [ "${#folder_choices[@]}" -eq 0 ]; then continue; fi
+    if [ "${#folder_choices[@]}" -eq 1 ]; then
+        case "${folder_choices[0]}" in 0|q|Q) continue ;; esac
+    fi
+    if ! select_folders "${folder_choices[@]}"; then
+        last_status=2
+        continue
+    fi
+    printf '\n%sSelected folders:%s\n' "$BOLD" "$RESET"
+    printf '  %s\n' "${SYNC_PATHS[@]}"
 
-"$runner" apply </dev/null
-exit $?
+    printf '\n  1) Dry run only (safe preview; default)\n'
+    printf '  2) Apply (automatic preview, then live mirror; no further confirmation)\n'
+    printf '  0) Cancel / return to operation menu\n\n'
+    ui_warn 'Apply may remove destination-only items; recovery backups are enabled.'
+    printf 'Choose mode [1/2/0, default 1]: '
+    if ! IFS= read -r choice; then
+        printf '\nExiting.\n'; exit "$last_status"
+    fi
+    case "$choice" in
+        1|'') requested_mode=dry-run ;;
+        2) requested_mode=apply ;;
+        0|q|Q) continue ;;
+        *) ui_fail_line 'Invalid mode.'; last_status=2; continue ;;
+    esac
+    execute_operation
+    last_status=$?
+    if [ "$requested_mode" = apply ]; then
+        exit "$last_status"
+    fi
+done
