@@ -96,7 +96,10 @@ cran_packages <- c(
   "quarto",
   "prismatic",
   "pheatmap",
-  "BiocManager"
+  "BiocManager",
+  "languageserver",
+  "lintr",
+  "reticulate"
 )
 
 install_cran(cran_packages)
