@@ -24,7 +24,7 @@
     "show_margin": false,
     "editor_theme": "Chrome",
     "reformat_on_save": true,
-    "use_air_formatter": true,
+    "use_air_formatter": false,
     "code_formatter": "external",
-    "code_formatter_external_command": "/home/sam/.local/bin/air"
+    "code_formatter_external_command": "/usr/bin/r-air format"
 }

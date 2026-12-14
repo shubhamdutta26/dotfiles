@@ -2,8 +2,8 @@
 
 ArchCrafted owns the desktop, Kitty, GTK/Qt, fonts, XCompose, application
 compatibility, basic shell/Git defaults and the base LazyVim starter. This repo
-owns portable editor preferences and personal shell functions. Do not run the
-legacy `setup-dotfiles.sh` on ArchCrafted or stow all packages at once.
+owns portable editor preferences and personal shell functions. The updated `setup-dotfiles.sh` previews and links only portable packages.
+Do not stow all packages at once. See [README.md](README.md) for usage.
 
 ## Editor and Bash (after base LazyVim is installed)
 
