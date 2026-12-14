@@ -50,12 +50,27 @@ Git identity belongs in local Git configuration, not a shared preference file.
 The old Git file uses the plaintext credential store; migrate authentication
 locally to a secure helper (or GitHub CLI) before removing that setting.
 
-The existing tracked Proton Drive binary and encrypted SSH backup need a
-separate migration before untracking them: move/copy to private storage,
-check for existing Stow links on every computer, and verify they still work.
-The ignore rules prevent accidental re-addition once untracked; they do not
-remove existing tracked files. Legacy Bash, Git and Compose files may contain
-personal settings: migrate those privately on each computer before deleting
-or sanitizing the tracked files. Removing files does not erase Git history.
+The Proton Drive executable and encrypted SSH backup are not tracked in the
+current tree. Install standalone executables separately, and store encrypted
+backups outside this repository. Ignore rules prevent accidental re-addition.
+
+The legacy Bash, Git and XCompose configurations are sanitized templates.
+Private aliases and SSH setup belong in `~/.config/bash/local.sh`; set Git
+identity and a secure credential helper locally. On ArchCrafted, merge private
+Compose shortcuts into `~/.XCompose.local` and run `xcompose-refresh`. On other
+systems, maintain a local Compose file with the required public and private
+entries using the desktop's supported Compose workflow.
+
+Before pulling the cleanup on another computer, check legacy Stow links and
+save any local identity, credentials configuration, Compose entries and shell
+aliases privately. If `~/.local/bin/proton-drive` links into this repo, replace
+that link with an independently installed executable before pulling. If an
+SSH backup is needed, save a verified copy outside the repo. Do not commit
+those private copies. Legacy Hyprland, Kitty, monitor, Foot and qvim packages
+remain available for existing installations, but are not part of the portable
+setup. No legacy directory is renamed, so existing unrelated links still work.
+
+Removing files from the current tree does not erase them from Git history.
+Review repository access and rotate any exposed credentials as appropriate.
 
 Do not run `stow --adopt` or stow every package indiscriminately.
