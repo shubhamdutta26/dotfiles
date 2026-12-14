@@ -26,8 +26,5 @@
 [rerere]
 	enabled = true           # Record and reuse conflict resolutions
 	autoupdate = true        # Apply stored conflict resolutions automatically
-[user]
-	name = Shubham Dutta
-	email = shubhamdutta86@protonmail.com
-[credential]
-	helper = store
+
+# Set identity and a suitable credential helper locally.
