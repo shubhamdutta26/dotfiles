@@ -1,1 +1,6 @@
 zettui-stats/.local/share/zettui/stats.json.lock
+
+# Local-only files; never add these to the portable repository.
+/bin/.local/bin/proton-drive
+/ssh-backups/
+/portable-shell/.config/bash/local.sh
