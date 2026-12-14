@@ -3,13 +3,7 @@
 # Include fast emoji access
 include "/usr/share/omarchy/default/xcompose"
 
-# Identification
-<Multi_key> <space> <n> : "Shubham Dutta"
-<Multi_key> <space> <e> : "shubhamdutta86@protonmail.com"
-<Multi_key> <space> <g> : "shubhamdutta26@gmail.com"
-<Multi_key> <space> <w> : "shubham.dutta@umassmed.edu"
-<Multi_key> <space> <p> : "+15085020586"
-<Multi_key> <space> <m> : "shubhamdutta26@protonmail.com"
+# Private shortcuts are not tracked. Use a local Compose file.
 
 # Greek characters (lowercase only)
 <Multi_key> <a> <l> : "α"  # Alpha

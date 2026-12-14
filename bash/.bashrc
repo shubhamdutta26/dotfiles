@@ -13,8 +13,6 @@ source "$OMARCHY_PATH/default/bash/rc"
 # Make an alias for invoking commands you use constantly
 # alias p='python'
 
-alias diagonalley='ssh shubham@192.168.1.2'
-alias androidstuff='ssh shubham@192.168.1.5'
 
 nvim() {
     local args=()
@@ -53,7 +51,9 @@ qvim() {
         command nvim "${args[@]}"
 }
 
-eval $(keychain --quiet --eval ~/.ssh/id_ed25519)
 export PATH="$HOME/.cargo/bin:$PATH"
 
-. "$HOME/.config/air/env.sh"
+[[ ! -r "$HOME/.config/air/env.sh" ]] || source "$HOME/.config/air/env.sh"
+
+# Private aliases and SSH setup are local, not tracked.
+[[ ! -r "$HOME/.config/bash/local.sh" ]] || source "$HOME/.config/bash/local.sh"
