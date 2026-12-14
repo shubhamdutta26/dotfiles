@@ -8,6 +8,11 @@ if (( EUID == 0 )); then
     echo 'Run as your regular user, not root.' >&2
     exit 1
 fi
+# The legacy setup replaces desktop-owned files; never run it on ArchCrafted.
+if [[ -d "$HOME/.local/state/arch-desktop" ]] || grep -qF '# >>> arch-desktop personal shell >>>' "$HOME/.bashrc" 2>/dev/null; then
+    echo 'ArchCrafted detected. Use the portable Stow instructions in PORTABLE.md instead.' >&2
+    exit 1
+fi
 command -v stow >/dev/null || { echo 'Install GNU Stow first.' >&2; exit 1; }
 [[ -d "$DOTFILES_DIR" ]] || { echo "Clone your dotfiles repository to $DOTFILES_DIR first." >&2; exit 1; }
 DOTFILES_DIR=$(realpath "$DOTFILES_DIR")

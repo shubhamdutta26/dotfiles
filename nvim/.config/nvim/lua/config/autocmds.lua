@@ -7,14 +7,36 @@
 -- Or remove existing autocmds by their group name (which is prefixed with `lazyvim_` for the defaults)
 -- e.g. vim.api.nvim_del_augroup_by_name("lazyvim_wrap_spell")
 
+local group = vim.api.nvim_create_augroup("ArchCraftedWritingTemplates", { clear = true })
+
+-- JSON double-quoted strings are valid YAML scalars for these titles and names.
+local function yaml(value)
+  return vim.json.encode(value)
+end
+
+local function author(lines, field)
+  local name = vim.env.ARCHCRAFTED_AUTHOR
+  if name and name ~= "" then
+    table.insert(lines, 3, field .. ": " .. yaml(name))
+  end
+end
+
+local function empty_buffer(buf)
+  return vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+end
+
 -- Add custom YAML header to Markdown files
 vim.api.nvim_create_autocmd("BufNewFile", {
+  group = group,
   pattern = "*.md",
-  callback = function()
+  callback = function(event)
+    if not empty_buffer(event.buf) then
+      return
+    end
     local date = os.date("%Y-%m-%d")
 
     -- Get filename without .md
-    local filename = vim.fn.expand("%:t:r")
+    local filename = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(event.buf), ":t:r")
 
     -- Convert hyphens/underscores to spaces
     local title = filename:gsub("[-_]", " ")
@@ -24,29 +46,34 @@ vim.api.nvim_create_autocmd("BufNewFile", {
 
     local lines = {
       "---",
-      "title: " .. title,
-      "author: Shubham Dutta",
+      "title: " .. yaml(title),
       "date: " .. date,
       "tags: []",
       "---",
       "",
     }
 
-    vim.api.nvim_buf_set_lines(0, 0, 0, false, lines)
+    author(lines, "author")
+    vim.api.nvim_buf_set_lines(event.buf, 0, -1, false, lines)
 
     -- Put cursor on first line after YAML
-    vim.api.nvim_win_set_cursor(0, { 7, 0 })
-
-    vim.cmd("startinsert")
+    if vim.api.nvim_get_current_buf() == event.buf then
+      vim.api.nvim_win_set_cursor(0, { #lines, 0 })
+      vim.cmd("startinsert")
+    end
   end,
 })
 
 -- Add custom YAML header to Quarto files
 vim.api.nvim_create_autocmd("BufNewFile", {
+  group = group,
   pattern = "*.qmd",
-  callback = function()
+  callback = function(event)
+    if not empty_buffer(event.buf) then
+      return
+    end
     -- Get filename without .qmd
-    local filename = vim.fn.expand("%:t:r")
+    local filename = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(event.buf), ":t:r")
 
     -- Convert hyphens/underscores to spaces
     local title = filename:gsub("[-_]", " ")
@@ -64,8 +91,7 @@ vim.api.nvim_create_autocmd("BufNewFile", {
       -- RevealJS YAML
       lines = {
         "---",
-        "title: " .. title,
-        "subtitle: Shubham Dutta, Ph.D.",
+        "title: " .. yaml(title),
         "date: today",
         "date-format: long",
         "format:",
@@ -94,19 +120,15 @@ vim.api.nvim_create_autocmd("BufNewFile", {
         "library(tidyr)",
         "library(dplyr)",
         "library(ggplot2)",
-        "library(tidyplate)",
+        "if (requireNamespace('tidyplate', quietly = TRUE)) library(tidyplate)",
         "library(ggtext)",
         "",
-        "systemfonts::register_variant(",
-        "  name = 'google-sans',",
-        "  family = 'Google Sans',",
-        "  weight = c('normal', 'bold')",
-        ")",
+        "plot_font <- Sys.getenv('ARCHCRAFTED_R_FONT', unset = 'sans')",
         "",
         "theme_custom <- function(font_size = 20) {",
         "  theme_linedraw(",
         "    base_size = font_size,",
-        "    base_family = 'google-sans'",
+        "    base_family = plot_font",
         "  ) +",
         "  theme(",
         "    panel.grid.major.x = element_blank(),",
@@ -132,8 +154,7 @@ vim.api.nvim_create_autocmd("BufNewFile", {
       -- Typst YAML
       lines = {
         "---",
-        "title: " .. title,
-        "author: Shubham Dutta",
+        "title: " .. yaml(title),
         "date: today",
         "date-format: long",
         "format:",
@@ -144,11 +165,13 @@ vim.api.nvim_create_autocmd("BufNewFile", {
       }
     end
 
-    vim.api.nvim_buf_set_lines(0, 0, 0, false, lines)
+    author(lines, quarto_type == "revealjs" and "subtitle" or "author")
+    vim.api.nvim_buf_set_lines(event.buf, 0, -1, false, lines)
 
     -- Put cursor after YAML
-    vim.api.nvim_win_set_cursor(0, { #lines, 0 })
-
-    vim.cmd("startinsert")
+    if vim.api.nvim_get_current_buf() == event.buf then
+      vim.api.nvim_win_set_cursor(0, { #lines, 0 })
+      vim.cmd("startinsert")
+    end
   end,
 })
