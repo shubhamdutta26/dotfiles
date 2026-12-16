@@ -24,6 +24,103 @@ Unified personal dotfiles for ArchCrafted, Omarchy and other Linux distributions
 | zettui-stats | Zettui statistics | Manual |
 | git | Private local configuration | Never tracked or stowed |
 
+## Linux distribution compatibility
+
+### Distribution-independent packages
+
+| Package | Requirements |
+| --- | --- |
+| zettlr | Zettlr installed; preserve writing statistics |
+| rstudio | RStudio installed; verify Air formatter path |
+| positron | Positron installed |
+| qvim | Neovim and Quarto |
+| nvim | Base LazyVim installation |
+| portable-shell | Bash |
+| xcompose | Compatible keyboard input system |
+| zettui | Zettui installed |
+| zettui-stats | Zettui writing statistics |
+
+### Partially distribution-independent packages
+
+| Package | Requirements |
+| --- | --- |
+| bin | Review script dependencies and machine-specific paths |
+| foot | Wayland and compatible theme configuration |
+| kitty | Compatible theme paths |
+
+### Omarchy and hardware-specific packages
+
+| Package | Intended environment |
+| --- | --- |
+| bash | Omarchy |
+| hypr | Omarchy Hyprland |
+| monitors-home | Home monitor hardware |
+| monitors-work | Work monitor hardware |
+
+Never stow both monitor packages simultaneously.
+Avoid overwriting ArchCrafted-managed configurations.
+
+### ArchCrafted-specific integration
+
+No top-level package is exclusively ArchCrafted-specific.
+
+The following Qvim files provide ArchCrafted theme integration:
+
+- `qvim/.config/qvim/colors/archcrafted_nord.lua`
+- `qvim/.config/qvim/colors/noctalia.lua`
+- `qvim/.config/qvim/lua/config/system-theme-noctalia.lua`
+
+Qvim also supports Omarchy themes and a standalone fallback.
+
+### Never stow
+
+| Folder | Purpose |
+| --- | --- |
+| git | Private local Git configuration |
+| examples | Reference configurations |
+| tests | Automated tests |
+
+## General Linux setup
+
+Install GNU Stow and the required applications separately.
+
+Preview portable configurations:
+
+```bash
+bash bin/.local/bin/setup-dotfiles.sh --plan qvim rstudio positron
+```
+
+Apply if there are no conflicts:
+
+```bash
+bash bin/.local/bin/setup-dotfiles.sh --apply qvim rstudio positron
+```
+
+### Zettlr
+
+Close Zettlr and back up existing writing statistics.
+
+```bash
+stow -nv --no-folding -t "$HOME" zettlr
+stow -v --no-folding -t "$HOME" zettlr
+```
+
+Apply only if the preview is clean.
+Never replace newer statistics with an older snapshot.
+
+### Additional packages
+
+Preview compatible packages individually:
+
+```bash
+stow -nv --no-folding -t "$HOME" foot
+stow -nv --no-folding -t "$HOME" xcompose
+stow -nv --no-folding -t "$HOME" bin
+```
+
+Remove the simulation flag only after reviewing conflicts.
+Never use --adopt blindly or stow every package together.
+
 ## ArchCrafted
 
 ArchCrafted manages the desktop, Noctalia, Hyprland, Kitty,
