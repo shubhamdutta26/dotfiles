@@ -366,6 +366,13 @@ end
 
 vim.keymap.set('n', '<leader>os', get_otter_symbols_lang, { desc = 'otter [s]ymbols' })
 
+vim.keymap.set("n", "<leader>qv", function()
+  vim.cmd("write")
+  local file = vim.fn.expand("%:p")
+  vim.cmd("tabnew")
+  vim.cmd("terminal quarto preview " .. vim.fn.shellescape(file))
+end, { desc = "Preview current Quarto file" })
+
 local function toggle_conceal()
   local lvl = vim.o.conceallevel
   if lvl > DefaultConcealLevel then
