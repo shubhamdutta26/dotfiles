@@ -12,12 +12,8 @@ return {
     'saghen/blink.cmp',
     enabled = true,
     dev = false,
-    -- version = '*',
-    -- OR build from source, requires nightly:
-    -- https://rust-lang.github.io/rustup/concepts/channels.html#working-with-nightly-rust
-    build = function()
-      require('blink.cmp').build():pwait()
-    end,
+    -- Use portable Lua fuzzy matching; no native library build required.
+    build = false,
     lazy = false,
 
     dependencies = {
@@ -46,6 +42,7 @@ return {
     ---@module 'blink.cmp'
     ---@type blink.cmp.Config
     opts = {
+      fuzzy = { implementation = 'lua' },
       keymap = {
         preset = 'enter',
         ['<c-y>'] = { 'show', 'show_documentation', 'hide_documentation' },
