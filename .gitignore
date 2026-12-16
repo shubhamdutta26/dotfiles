@@ -4,3 +4,6 @@ zettui-stats/.local/share/zettui/stats.json.lock
 /bin/.local/bin/proton-drive
 /ssh-backups/
 /portable-shell/.config/bash/local.sh
+
+# Machine-specific Git configuration
+/git/
