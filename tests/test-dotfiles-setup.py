@@ -1,5 +1,6 @@
 """Offline tests for package selection and Stow safety, with a fake Stow."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -73,6 +74,62 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         (self.home / '.config').symlink_to(self.home / 'other')
         self.assertNotEqual(self.run_setup('--apply').returncode, 0)
         self.assertEqual(self.calls(), [])
+
+    def starter(self):
+        path = self.home / '.config/nvim/lua/config'
+        path.mkdir(parents=True)
+        for file in (ROOT / 'tests/fixtures/lazyvim-starter').glob('*.lua'):
+            shutil.copyfile(file, path / file.name)
+        return path
+
+    def test_migrate_known_starter(self):
+        path = self.starter()
+        (path / 'lazy.lua').write_text('keep')
+        result = self.run_setup('--apply', '--migrate-starter')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backups = list(self.home.glob('.nvim-before-stow.*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o700)
+        for file in ('autocmds.lua', 'keymaps.lua', 'options.lua'):
+            self.assertFalse((path / file).exists())  # fake Stow never creates links
+            self.assertEqual((backups[0] / file).read_bytes(),
+                             (ROOT / 'tests/fixtures/lazyvim-starter' / file).read_bytes())
+        self.assertEqual((path / 'lazy.lua').read_text(), 'keep')
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_migrate_refuses_custom_file_before_moving_any(self):
+        path = self.starter()
+        (path / 'options.lua').write_text('-- custom preference')
+        self.assertNotEqual(self.run_setup('--apply', '--migrate-starter').returncode, 0)
+        self.assertEqual(len(list(path.glob('*.lua'))), 3)
+        self.assertEqual((path / 'options.lua').read_text(), '-- custom preference')
+        self.assertEqual(list(self.home.glob('.nvim-before-stow.*')), [])
+        self.assertEqual(self.calls(), [])
+
+    def test_migrate_failed_preview_restores_starter(self):
+        path = self.starter()
+        originals = {file.name: file.read_bytes() for file in path.glob('*.lua')}
+        self.env['FAIL_PREVIEW'] = '1'
+        self.assertNotEqual(self.run_setup('--apply', '--migrate-starter').returncode, 0)
+        self.assertEqual({file.name: file.read_bytes() for file in path.glob('*.lua')}, originals)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(list(self.home.glob('.nvim-before-stow.*'))), 1)
+
+    def test_migrate_plan_refused_without_mutation(self):
+        path = self.starter()
+        self.assertEqual(self.run_setup('--plan', '--migrate-starter').returncode, 2)
+        self.assertEqual(len(list(path.glob('*.lua'))), 3)
+        self.assertEqual(self.calls(), [])
+
+    def test_migrate_existing_symlinks_untouched(self):
+        path = self.starter()
+        target = path / 'options.lua'
+        target.unlink()
+        target.symlink_to(self.home / 'foreign')
+        self.env['FAIL_PREVIEW'] = '1'
+        self.assertNotEqual(self.run_setup('--apply', '--migrate-starter').returncode, 0)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(os.readlink(target), str(self.home / 'foreign'))
 
     def test_refuse_nonstandard_xdg(self):
         self.env['XDG_CONFIG_HOME'] = str(self.home / 'other')
