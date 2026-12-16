@@ -22,6 +22,11 @@ return {
     'obsidian-nvim/obsidian.nvim',
     version = '*',
     enabled = true,
+    -- A fresh workstation may not have the notes directory mounted yet.
+    -- Keep the plugin installed, but skip loading until the workspace exists.
+    cond = function()
+      return vim.fn.isdirectory(vim.fn.expand('~/notes')) == 1
+    end,
     lazy = false,
     ft = 'markdown',
     dependencies = {
