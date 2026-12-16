@@ -59,12 +59,10 @@ nvim slides.qmd --revealjs
 
 No qvim integration is added. For changes to these files, edit the linked files
 and review the repository diff before committing. Never commit credentials or
-private Compose content. Do not stow the legacy `bash`, `hypr`, `kitty`,
-`monitors-*`, `xcompose`, `git` or entire `bin` packages on ArchCrafted yet.
-The existing R setup script can be invoked directly, separately from the installer.
-RStudio and Positron are optional portable packages. Legacy desktop packages
-remain available for other installations, but private Bash, Git and Compose
-entries are local only. See README.md for migration notes. Zettui is unchanged.
+private Compose content. The legacy desktop, shell, Git and Compose Stow packages have been retired.
+See [MIGRATION.md](MIGRATION.md) before pulling this cleanup on existing PCs.
+The R setup script can be invoked directly, separately from the installer.
+RStudio and Positron remain optional portable packages. Zettui is unchanged.
 
 To undo the transfer, run `stow -Dv --no-folding -t "$HOME" nvim portable-shell`
 from this repository, then restore the three files from your private backup

@@ -1,76 +1,74 @@
 # Personal dotfiles
 
-ArchCrafted installs the desktop and applications. This repository provides
-portable personal configuration for Linux. Install GNU Stow and base LazyVim
-first; no packages or services are installed by the dotfiles setup.
+ArchCrafted (`v0.8.0-rc.1` personal profile or later compatible revision)
+installs the operating system packages and owns the desktop configuration.
+This repository contains only additional personal preferences and utilities,
+plus optional standalone qvim configuration and machine migration examples.
+No packages or services are installed by dotfiles setup.
 
-From the repository root:
+## Fresh ArchCrafted installation
+
+Keep this checkout at a stable location (for example `~/dotfiles`). Run from
+its root as your ordinary user, after installing ArchCrafted:
 
 ```bash
 bash bin/.local/bin/setup-dotfiles.sh --plan
 bash bin/.local/bin/setup-dotfiles.sh --apply
 ```
 
-Add `rstudio` or `positron` after `--plan` or `--apply` to opt into those
-preferences. Close the IDE before linking its preferences; applications may
-replace a symlink when saving. Check the links after changing settings.
-The RStudio external formatter uses `/usr/bin/r-air format`, provided by
-ArchCrafted's reviewed `r-air-bin` package. The separate native Air download
-option is disabled so RStudio uses the selected external formatter. On other
-Linux distributions, choose the actual installed Air executable in RStudio
-(e.g. `air format` if it is on the GUI application's PATH). This preference is
-shared through Stow; avoid committing a machine-specific change inadvertently.
-Positron's existing formatter preferences are unchanged.
-
-The setup stops on Stow conflicts without moving or adopting files. Review
-and back up conflicting files privately before retrying. On a fresh LazyVim
-installation, see [PORTABLE.md](PORTABLE.md) for the three starter files to
-back up and the Bash source lines needed outside ArchCrafted.
+The default links only the three portable LazyVim Lua files and the Bash
+Quarto wrapper. If the LazyVim starter files already exist, follow
+[PORTABLE.md](PORTABLE.md) to back them up and resolve conflicts before applying.
+Add `rstudio` or `positron` after `--plan` or `--apply` to opt in to those IDE
+preferences. Close the IDE first; apps may replace links when saving settings.
+RStudio uses `/usr/bin/r-air format` from ArchCrafted; on other distributions
+choose the locally installed Air executable. Positron preferences are unchanged.
 
 ## Ownership
 
-- Default: `nvim`, `portable-shell` (editor and Bash format flags).
-- Optional IDE preferences: `rstudio`, `positron`.
-- `zettlr`: snippets, dictionary and existing writing statistics; review
-  manually before linking the whole package. Do not overwrite live statistics.
-- `bin`: individual utilities, including `setup-r.R`. Run the desired script
-  directly or link individual files; never stow the whole package by default.
-- `bash`, `git`, `hypr`, `kitty`, `foot`, `monitors-home`, `monitors-work`,
-  `xcompose`, `qvim`: legacy/optional configurations, not installed by setup.
-  On Omarchy, keep your existing desktop links or manage them explicitly.
-  Do not stow legacy desktop or Git configurations on ArchCrafted.
-- `zettui` and `zettui-stats`: existing workflow, unchanged.
+| Owner | Configuration |
+| --- | --- |
+| ArchCrafted | Packages, Hyprland, Noctalia, greeter, Kitty, fonts, GTK/Qt, Strata, Brave policies, security, base Bash/Git, Compose, base LazyVim and theme |
+| Default Stow packages | `nvim`, `portable-shell` |
+| Optional IDE settings | `rstudio`, `positron` |
+| Personal notes and data | `zettui`, `zettui-stats`, `zettlr` (manual; close apps and protect live data) |
+| Optional separate editor | `qvim` and its launcher (not part of LazyVim; legacy theme integration is Omarchy-specific) |
+| Personal utilities | `bin` (run or link individual scripts only) |
+| Local only | Host-specific Hyprland settings, shell aliases/author, Git identity/credentials, private Compose |
 
-## Private files and local binaries
+`examples/monitors/` is reference material, not a Stow package. See
+[MIGRATION.md](MIGRATION.md) for retired shortcuts, Git preferences, and safe
+migration of older installations. Do not stow all directories indiscriminately.
 
-Keep private shell aliases, author identity and machine paths in
-`~/.config/bash/local.sh` (not a link to the repository). Keep private Compose
-entries in `~/.XCompose.local` on ArchCrafted and use `xcompose-refresh`.
-Git identity belongs in local Git configuration, not a shared preference file.
-The old Git file uses the plaintext credential store; migrate authentication
-locally to a secure helper (or GitHub CLI) before removing that setting.
+## Notes and scripts
 
-The Proton Drive executable and encrypted SSH backup are not tracked in the
-current tree. Install standalone executables separately, and store encrypted
-backups outside this repository. Ignore rules prevent accidental re-addition.
+Existing Zettui and Zettlr configs, snippets, dictionary, targets, tags and
+writing statistics are retained unchanged. Never replace a newer live stats
+file with an older repository snapshot. Close both apps and back up both stats
+files before handoff or linking; use `sync-writing-stats --dry-run` to inspect
+its decision (the script may create lock/state paths). These data may be private;
+review repository visibility and access. Do not delete stats as part of cleanup.
+R libraries, Rust tooling, Anaconda and personal backup/export/sync utilities
+remain separate and opt-in. Review paths and destinations before running any
+backup or restore utility. The Anaconda setup accepts repository terms; run it
+only if you agree to them. Do not use a blanket `stow bin` operation.
 
-The legacy Bash, Git and XCompose configurations are sanitized templates.
-Private aliases and SSH setup belong in `~/.config/bash/local.sh`; set Git
-identity and a secure credential helper locally. On ArchCrafted, merge private
-Compose shortcuts into `~/.XCompose.local` and run `xcompose-refresh`. On other
-systems, maintain a local Compose file with the required public and private
-entries using the desktop's supported Compose workflow.
+## Maintenance
 
-Before pulling the cleanup on another computer, check legacy Stow links and
-save any local identity, credentials configuration, Compose entries and shell
-aliases privately. If `~/.local/bin/proton-drive` links into this repo, replace
-that link with an independently installed executable before pulling. If an
-SSH backup is needed, save a verified copy outside the repo. Do not commit
-those private copies. Legacy Hyprland, Kitty, monitor, Foot and qvim packages
-remain available for existing installations, but are not part of the portable
-setup. No legacy directory is renamed, so existing unrelated links still work.
+Update ArchCrafted packages using its own documented updater. For dotfiles,
+review `git status`, then `git pull --ff-only` in this repository. Linked files
+change immediately; close affected applications before pulling and back up live
+writing data. Run the setup preview for any new portable configuration paths.
+Do not move/delete this checkout while links depend on it.
 
-Removing files from the current tree does not erase them from Git history.
-Review repository access and rotate any exposed credentials as appropriate.
+## Private files
 
-Do not run `stow --adopt` or stow every package indiscriminately.
+Keep private shell settings in `~/.config/bash/local.sh`, Git identity and
+credential configuration locally, and private Compose in `~/.XCompose.local`
+(refresh using ArchCrafted's `xcompose-refresh`). Never commit generated Compose,
+credentials, private keys, or backups. Removing files from the current tree
+never erases prior Git history. Review repository access and rotate exposed
+credentials if necessary.
+
+**Before applying or pulling this cleanup on an existing PC**, read
+[MIGRATION.md](MIGRATION.md). Legacy Stow links may otherwise become dangling.
