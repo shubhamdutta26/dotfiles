@@ -17,8 +17,10 @@ bash bin/.local/bin/setup-dotfiles.sh --apply
 ```
 
 The default links only the three portable LazyVim Lua files and the Bash
-Quarto wrapper. If the LazyVim starter files already exist, follow
-[PORTABLE.md](PORTABLE.md) to back them up and resolve conflicts before applying.
+Quarto wrapper. If the preview reports only the three unmodified LazyVim starter files, close
+Neovim and use `bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter`.
+This recognizes exact known starter contents, backs them up privately, and
+refuses customized files. See [PORTABLE.md](PORTABLE.md) for recovery.
 Add `rstudio` or `positron` after `--plan` or `--apply` to opt in to those IDE
 preferences. Close the IDE first; apps may replace links when saving settings.
 RStudio uses `/usr/bin/r-air format` from ArchCrafted; on other distributions

@@ -13,28 +13,21 @@ From this repository, run a dry run first:
 stow -nv --no-folding -t "$HOME" nvim portable-shell
 ```
 
-Existing regular editor files from the starter will be reported as conflicts.
-Close Neovim and back up just those files to a private directory before Stow:
+If the only conflicts are the three default starter files, close Neovim and run:
 
 ```sh
-backup=$(mktemp -d "$HOME/.nvim-before-stow.XXXXXXXX")
-chmod 700 "$backup"
-for file in autocmds.lua keymaps.lua options.lua; do
-    path="$HOME/.config/nvim/lua/config/$file"
-    if [ -f "$path" ] && [ ! -L "$path" ]; then
-        mv -- "$path" "$backup/$file"
-    fi
-done
-printf 'Backup: %s\n' "$backup"
-stow -nv --no-folding -t "$HOME" nvim portable-shell
+bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter
 ```
 
-If the preview shows any other conflicts, stop and inspect them. Do not use
-`--adopt` or force overwrites. When the preview succeeds:
-
-```sh
-stow -v --no-folding -t "$HOME" nvim portable-shell
-```
+The explicit migration compares each existing regular file against the exact
+known starter snapshots in `tests/fixtures/lazyvim-starter/`, and refuses
+customized files before moving any. It saves matching files in a private
+`~/.nvim-before-stow.*` directory, prints the path, then runs the usual Stow
+simulation and apply. If either fails, it restores backed-up files whose
+original paths are still absent; any partial links are left for review and the
+backup is retained. Keep the backup. Existing symlinks are never moved by
+this migration. Other conflicts require manual review. Do not use `--adopt`.
+If the original preview is already clean, use the ordinary `--apply` command.
 
 The three editor files are now symlinks to the repo. Leave all other LazyVim
 files, plugin extras, lockfiles and the live config directory untouched.
