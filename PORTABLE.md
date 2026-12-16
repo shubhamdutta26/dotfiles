@@ -1,4 +1,4 @@
-# Portable dotfiles on ArchCrafted
+# Portable dotfiles on Linux
 
 ArchCrafted owns the desktop, Kitty, GTK/Qt, fonts, XCompose, application
 compatibility, basic shell/Git defaults and the base LazyVim starter. This repo
@@ -13,28 +13,21 @@ From this repository, run a dry run first:
 stow -nv --no-folding -t "$HOME" nvim portable-shell
 ```
 
-Existing regular editor files from the starter will be reported as conflicts.
-Close Neovim and back up just those files to a private directory before Stow:
+If the only conflicts are the three default starter files, close Neovim and run:
 
 ```sh
-backup=$(mktemp -d "$HOME/.nvim-before-stow.XXXXXXXX")
-chmod 700 "$backup"
-for file in autocmds.lua keymaps.lua options.lua; do
-    path="$HOME/.config/nvim/lua/config/$file"
-    if [ -f "$path" ] && [ ! -L "$path" ]; then
-        mv -- "$path" "$backup/$file"
-    fi
-done
-printf 'Backup: %s\n' "$backup"
-stow -nv --no-folding -t "$HOME" nvim portable-shell
+bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter
 ```
 
-If the preview shows any other conflicts, stop and inspect them. Do not use
-`--adopt` or force overwrites. When the preview succeeds:
-
-```sh
-stow -v --no-folding -t "$HOME" nvim portable-shell
-```
+The explicit migration compares each existing regular file against the exact
+known starter snapshots in `tests/fixtures/lazyvim-starter/`, and refuses
+customized files before moving any. It saves matching files in a private
+`~/.nvim-before-stow.*` directory, prints the path, then runs the usual Stow
+simulation and apply. If either fails, it restores backed-up files whose
+original paths are still absent; any partial links are left for review and the
+backup is retained. Keep the backup. Existing symlinks are never moved by
+this migration. Other conflicts require manual review. Do not use `--adopt`.
+If the original preview is already clean, use the ordinary `--apply` command.
 
 The three editor files are now symlinks to the repo. Leave all other LazyVim
 files, plugin extras, lockfiles and the live config directory untouched.
@@ -57,14 +50,12 @@ nvim document.qmd
 nvim slides.qmd --revealjs
 ```
 
-No qvim integration is added. For changes to these files, edit the linked files
+Qvim is available as an optional package with ArchCrafted, Omarchy and standalone theme providers. For changes to these files, edit the linked files
 and review the repository diff before committing. Never commit credentials or
-private Compose content. Do not stow the legacy `bash`, `hypr`, `kitty`,
-`monitors-*`, `xcompose`, `git` or entire `bin` packages on ArchCrafted yet.
-The existing R setup script can be invoked directly, separately from the installer.
-RStudio and Positron are optional portable packages. Legacy desktop packages
-remain available for other installations, but private Bash, Git and Compose
-entries are local only. See README.md for migration notes. Zettui is unchanged.
+private Compose content. Desktop, shell and Compose packages are retained for compatible Linux environments. Git configuration remains local and untracked.
+See [MIGRATION.md](MIGRATION.md) before changing existing Stow links.
+The R setup script can be invoked directly, separately from the installer.
+RStudio and Positron remain optional portable packages. Zettui is unchanged.
 
 To undo the transfer, run `stow -Dv --no-folding -t "$HOME" nvim portable-shell`
 from this repository, then restore the three files from your private backup
@@ -78,3 +69,20 @@ nvim --headless -u NONE -i NONE -n -l tests/test-personal-nvim.lua
 ```
 
 Use a disposable HOME for native tests if you have a local clipboard module.
+
+
+## Optional packages
+
+The setup script accepts bin, qvim, rstudio, positron, foot
+and xcompose as explicit optional packages.
+
+Review personal utilities before selecting bin.
+
+Desktop configurations and application data require manual review.
+Do not overwrite ArchCrafted-managed files with Omarchy configurations.
+
+## Setup tests
+
+```sh
+python3 tests/test-dotfiles-setup.py -v
+```

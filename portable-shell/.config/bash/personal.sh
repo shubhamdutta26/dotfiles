@@ -22,3 +22,21 @@ if [[ $- == *i* ]] && command -v nvim >/dev/null 2>&1; then
         }
     fi
 fi
+
+unalias qvim 2>/dev/null || true
+
+qvim() {
+    local args=()
+    local quarto_type="typst"
+
+    for arg in "$@"; do
+        case "$arg" in
+            --revealjs) quarto_type="revealjs" ;;
+            --typst)    quarto_type="typst" ;;
+            *)          args+=("$arg") ;;
+        esac
+    done
+
+    NVIM_APPNAME=qvim QUARTO_TYPE="$quarto_type" \
+        command nvim "${args[@]}"
+}

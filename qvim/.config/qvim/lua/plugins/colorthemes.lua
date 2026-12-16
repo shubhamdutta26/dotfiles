@@ -50,7 +50,6 @@ local colorizer = { -- color html colors
 }
 
 local theme = require('config.system-theme')
-local specs = theme.specs()
-if not specs then specs = fallback end
+local specs = theme.specs() or fallback
 specs[#specs + 1] = colorizer
 return specs
