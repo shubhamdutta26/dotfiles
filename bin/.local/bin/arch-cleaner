@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# arch-cleaner — standalone, conservative Arch Linux maintenance.
+# No desktop integration, scheduled jobs, package installation or removal.
+set -uo pipefail
+export LC_ALL=C
+
+mode=scan
+keep=3
+do_aur=0
+do_journal=0
+do_large=0
+dry_run=0
+failed=0
+
+usage() {
+    cat <<'HELP'
+Usage: arch-cleaner.sh [scan|clean] [OPTIONS]
+
+  scan                     Preview only (default).
+  clean                    Preview, then ask before deleting anything.
+  --dry-run, -n            Preview only, even with clean.
+  --keep N                 Retain N package versions (2-20; default 3).
+  --aur                    Also empty yay/paru build caches, including downloaded
+                           sources and built archives. Close all AUR builds first.
+  --journal                Also vacuum archived system journals toward 500 MiB.
+  --large-files            Report files larger than 1 GiB in visible home folders.
+  -h, --help               Show this help.
+
+Default clean: pacman cache, local application caches, and developer caches.
+Trash is never touched. Orphan packages are listed, never uninstalled.
+Close running apps, package managers and developer tools before cleaning.
+Run as a regular user; sudo is used only for system cache/log cleanup.
+Install pacman-contrib yourself if paccache is missing.
+HELP
+}
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+heading() { printf '\n== %s ==\n' "$*"; }
+
+if (( $# )) && [[ $1 == scan || $1 == clean ]]; then
+    mode=$1
+    shift
+fi
+while (( $# )); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -n|--dry-run) dry_run=1 ;;
+        --aur) do_aur=1 ;;
+        --journal) do_journal=1 ;;
+        --large-files) do_large=1 ;;
+        --keep)
+            (( $# >= 2 )) || die '--keep needs a number'
+            [[ $2 =~ ^([2-9]|1[0-9]|20)$ ]] || die '--keep must be 2-20'
+            keep=$2
+            shift ;;
+        *) die "unknown argument: $1 (see --help)" ;;
+    esac
+    shift
+done
+(( dry_run == 0 )) || mode=scan
+(( EUID != 0 )) || die 'Run as your regular user, without sudo.'
+command -v pacman >/dev/null 2>&1 || die 'This utility requires an Arch Linux/pacman system.'
+
+home_dir=$(realpath -e -- "${HOME:?HOME is not set}") || die 'Cannot resolve HOME.'
+[[ -d $home_dir && -O $home_dir && $home_dir != / ]] ||
+    die 'HOME must be an existing directory owned by the current user.'
+cache_home=${XDG_CACHE_HOME:-"$home_dir/.cache"}
+
+# Accept only existing, user-owned directories physically beneath HOME.
+# Reject symbolic links anywhere below HOME and paths that escape it.
+safe_dir() {
+    local path=$1 lexical physical
+    [[ $path == /* && $path != *$'\n'* && $path != *$'\t'* && -d $path && -O $path ]] || return 1
+    lexical=$(realpath -ms -- "$path") || return 1
+    physical=$(realpath -e -- "$path") || return 1
+    [[ $lexical == "$physical" && $physical == "$home_dir/"* ]] || return 1
+    printf '%s\n' "$physical"
+}
+
+human() { numfmt --to=iec-i --suffix=B "${1:-0}"; }
+
+# Restrict recursive cleaning to a real, user-owned directory, not beneath or
+# containing a separate mount. Never traverse a symlink or a mounted subtree.
+# /proc mountinfo also lists same-filesystem bind mounts (unlike -xdev).
+safe_cache_dir() {
+    local candidate=$1 directory line mount
+    directory=$(safe_dir "$candidate") || return 1
+    [[ -r /proc/self/mountinfo ]] || return 1
+    while read -r _ _ _ _ line _; do
+        printf -v mount '%b' "$line"
+        if [[ $mount == "$directory" || $mount == "$directory/"* ]]; then
+            return 1
+        fi
+    done < /proc/self/mountinfo
+    printf '%s\n' "$directory"
+}
+
+# Keep shell/session state, backups, models and downloaded toolchains.
+# Developer and AUR directories are classified separately below.
+protected_name() {
+    case "${1,,}" in
+        omarchy*|archcraft*|quickshell|waybar|hyprland|hypr*|mako|walker|elephant|uwsm|\
+        trash|trash-*|.trash*|backup*|*backup|*.bak|*.backup|*.old|*.orig|\
+        huggingface|ms-playwright*|puppeteer|cypress|electron|electron-builder|\
+        lm-studio*|torch|whisper|argos-translate|chrome-devtools-mcp|mise)
+            return 0 ;;
+    esac
+    return 1
+}
+
+dev_name() {
+    case "${1,,}" in
+        pip|uv|pypoetry|go-build|gopls|goimports|pnpm|yarn|node-gyp|composer|\
+        deno|.bun|typescript|ccache|sccache|zig|bazel|gradle|npm|cargo|rustup)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# Display allocated bytes (an estimate; shared/hardlinked files may free less).
+# Never queue a directory unless its preview succeeds.
+declare -a cleanup_dirs=()
+declare -A queued=()
+cache_total=0
+queue_dir() {
+    local candidate=$1 dir bytes
+    [[ -d $candidate ]] || return 0
+    if ! dir=$(safe_cache_dir "$candidate"); then
+        warn "Skipping unsafe or mounted cache directory: $candidate"
+        return 0
+    fi
+    [[ ! ${queued[$dir]+present} ]] || return 0
+    if ! bytes=$(du -sx -B1 -- "$dir" | cut -f1); then
+        warn "Cannot fully preview $dir; skipping."
+        failed=1
+        return 0
+    fi
+    [[ $bytes =~ ^[0-9]+$ ]] || return 0
+    queued["$dir"]=1
+    cleanup_dirs+=("$dir")
+    cache_total=$(( cache_total + bytes ))
+    printf '  %10s  %q\n' "$(human "$bytes")" "$dir"
+}
+
+# Empty only the selected directory contents, keeping its root intact.
+# No symlink traversal; no cross-filesystem traversal.
+clean_cache_dir() {
+    local dir=$1
+    if [[ $(safe_cache_dir "$dir") != "$dir" ]]; then
+        warn "Cache path changed or became a mount point; refusing: $dir"
+        return 1
+    fi
+    find -P "$dir" -xdev -depth -mindepth 1 -delete
+}
+
+# Fixed root-owned executable paths for privileged operations; no shell snippets.
+as_root() {
+    if [[ ! -x /usr/bin/sudo ]]; then
+        warn 'sudo is unavailable; skipping privileged operation.'
+        return 1
+    fi
+    /usr/bin/sudo -- "$@"
+}
+
+# Respect the configured pacman database path; never remove its lock.
+pacman_idle() {
+    local dbpath=/var/lib/pacman
+    if [[ -x /usr/bin/pacman-conf ]]; then
+        dbpath=$(/usr/bin/pacman-conf DBPath) ||
+            { warn 'Cannot determine pacman database path; skipping package cache cleanup.'; return 1; }
+    fi
+    [[ -n $dbpath && $dbpath == /* ]] ||
+        { warn 'Invalid pacman database path; skipping.'; return 1; }
+    [[ ! -e ${dbpath%/}/db.lck ]] ||
+        { warn 'Pacman database is locked; do not clean packages during an upgrade.'; return 1; }
+}
+
+pkg_ready=0
+journal_ready=0
+
+heading 'Disk space before cleanup'
+df -h -- / "$home_dir"
+
+heading "Pacman package cache (keep $keep versions)"
+if [[ -x /usr/bin/paccache ]]; then
+    if pacman_idle && /usr/bin/paccache --dryrun --verbose --keep "$keep"; then
+        pkg_ready=1
+    else
+        warn 'Package cache preview failed; this module will not be cleaned.'
+        failed=1
+    fi
+else
+    printf 'Skipped: paccache is not installed (package: pacman-contrib).\n'
+fi
+
+# Broad cache cleanup is confined to the conventional ~/.cache directory.
+# A custom XDG_CACHE_HOME may point at unrelated data; do not bulk-clean it.
+standard_cache="$home_dir/.cache"
+cache_dir=''
+if [[ -d $standard_cache ]]; then
+    cache_dir=$(safe_dir "$standard_cache") || cache_dir=''
+fi
+
+heading 'Application caches (close applications first)'
+if [[ -n $cache_dir ]]; then
+    for path in "$cache_dir"/* "$cache_dir"/.[!.]* "$cache_dir"/..?*; do
+        [[ -d $path && ! -L $path ]] || continue
+        name=${path##*/}
+        protected_name "$name" && continue
+        dev_name "$name" && continue
+        [[ $name != yay && $name != paru ]] || continue
+        queue_dir "$path"
+    done
+else
+    printf 'No safe ~/.cache directory found.\n'
+fi
+if [[ $cache_home != "$standard_cache" ]]; then
+    warn 'Custom XDG_CACHE_HOME detected; bulk cleanup is restricted to ~/.cache.'
+fi
+
+heading 'Developer caches (close IDEs and stop builds first)'
+if [[ -n $cache_dir ]]; then
+    for path in "$cache_dir"/* "$cache_dir"/.[!.]* "$cache_dir"/..?*; do
+        [[ -d $path && ! -L $path ]] || continue
+        name=${path##*/}
+        # Do not delete Cargo/rustup/mise roots, which can contain toolchains.
+        case "${name,,}" in cargo|rustup|mise) continue ;; esac
+        dev_name "$name" || continue
+        queue_dir "$path"
+    done
+fi
+for path in \
+    "$home_dir/.npm/_cacache" \
+    "$home_dir/.bun/install/cache" \
+    "$home_dir/.cargo/registry/cache" \
+    "$home_dir/.gradle/caches" \
+    "$home_dir/.local/share/pnpm/store"; do
+    queue_dir "$path"
+done
+
+heading 'AUR build caches'
+if [[ -n $cache_dir ]]; then
+    for path in "$cache_dir/yay" "$cache_dir/paru"; do
+        [[ -d $path && ! -L $path ]] || continue
+        if (( do_aur )); then
+            queue_dir "$path"
+        else
+            du -shx -- "$path" || warn "Cannot fully read $path"
+        fi
+    done
+fi
+if (( ! do_aur )); then
+    printf 'Report only; use --aur to empty downloaded sources and build archives.\n'
+else
+    printf 'AUR cache contents, including any local PKGBUILD edits, will be removed.\n'
+fi
+printf '\nEstimated user-cache size selected: %s\n' "$(human "$cache_total")"
+
+heading 'Orphan packages (report only)'
+if orphans=$(pacman -Qdtq); then
+    printf '%s\n' "$orphans"
+elif [[ -z $orphans ]]; then
+    printf 'No orphan packages reported.\n'
+else
+    warn 'Could not complete orphan query.'
+    failed=1
+fi
+
+if (( do_journal )); then
+    heading 'Journal logs (archived logs only; target 500 MiB)'
+    if [[ -x /usr/bin/journalctl ]] && /usr/bin/journalctl --disk-usage; then
+        journal_ready=1
+        printf 'Exact reclaimable size is unknown until vacuuming.\n'
+    else
+        warn 'Journal preview unavailable; skipping.'
+        failed=1
+    fi
+fi
+
+if (( do_large )); then
+    heading 'Large files (>1 GiB; report only)'
+    find -P "$home_dir" -xdev -mindepth 1 \
+        \( -path "$home_dir/.*" -o -name .git -o -name node_modules \) -prune -o \
+        -type f -size +1073741824c -printf '%s\t%p\n' |
+        sort -nr | numfmt --field=1 --to=iec-i --suffix=B ||
+        { warn 'Large-file scan was incomplete.'; failed=1; }
+fi
+
+if [[ $mode == scan ]]; then
+    printf '\nPreview complete. Nothing was deleted. Use clean with the same options to apply.\n'
+    exit "$failed"
+fi
+
+if (( pkg_ready == 0 && ${#cleanup_dirs[@]} == 0 && journal_ready == 0 )); then
+    printf '\nNo cleanup operations are ready.\n'
+    exit "$failed"
+fi
+
+[[ -t 0 && -t 1 ]] || die 'Cleanup requires an interactive terminal.'
+printf '\nClose applications and stop package managers/builds before proceeding.\n'
+printf 'Selected cache contents will be permanently deleted; reports and Trash are not touched.\n'
+printf 'Type CLEAN to proceed, or press Enter to cancel: '
+read -r answer || exit 1
+[[ $answer == CLEAN ]] || { printf 'Cancelled. Nothing deleted.\n'; exit "$failed"; }
+
+if (( pkg_ready )); then
+    heading 'Cleaning pacman cache'
+    if ! pacman_idle || ! as_root /usr/bin/paccache --remove --keep "$keep"; then failed=1; fi
+fi
+
+for directory in "${cleanup_dirs[@]}"; do
+    heading "Cleaning $directory"
+    if ! clean_cache_dir "$directory"; then
+        warn "Could not fully clean: $directory"
+        failed=1
+    fi
+done
+
+if (( journal_ready )); then
+    heading 'Vacuuming archived system journal'
+    as_root /usr/bin/journalctl --vacuum-size=500M || failed=1
+fi
+
+heading 'Disk space after cleanup'
+df -h -- / "$home_dir"
+if (( failed )); then
+    warn 'Finished with one or more skipped or failed operations.'
+else
+    printf 'Cleanup complete.\n'
+fi
+exit "$failed"
