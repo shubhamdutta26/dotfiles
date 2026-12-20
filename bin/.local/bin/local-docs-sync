@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local Documents Sync 2.2 -- single executable, no formatting commands.
+# Backup main PC NVMe to internal 120GB HDD
 set -euo pipefail
 umask 077
 export LC_ALL=C
