@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Manual one-way Proton Drive transfers with destination recovery history."""
+import argparse
+import fcntl
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+
+# EDIT THIS SECTION: name: (local folder, Proton Drive folder).
+# Remote folders are relative to the root of proton-drive:.
+# Enable only the folders you actually intend to transfer.
+REMOTE = "proton-drive"
+FOLDERS = {
+    "personal": ("~/Documents/01_Personal", "01_Personal"),
+    "work": ("~/Documents/02_Work", "02_Work"),
+    "documents": ("~/Documents/03_Documents", "03_Documents"),
+    "dsfe": ("~/Documents/04_DSFE", "04_DSFE"),
+    "job": ("~/Documents/05_Job-search", "05_Job-search"),
+    "books": ("~/Documents/06_Books", "06_Books"),
+    "softwares": ("~/Documents/07_Softwares", "07_Softwares"),
+}
+HISTORY = "_proton-sync-history"
+MAX_MIRROR_DELETIONS = 25
+HOME = Path.home().resolve()
+STATE = HOME / ".local/share/proton-sync"
+
+class SafetyError(Exception):
+    pass
+
+def fail(message):
+    raise SafetyError(message)
+
+def overlap(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+def profiles():
+    result = {}
+    for name, (local, remote) in FOLDERS.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name == "all":
+            fail(f"Invalid profile name: {name}")
+        raw = Path(local).expanduser()
+        if not raw.is_absolute() or ".." in raw.parts or ":" in str(raw):
+            fail(f"{name}: use an absolute or ~/ local path without '..' or ':'.")
+        path = raw.resolve()
+        if path == HOME or path == Path("/") or path != raw or overlap(path, STATE):
+            fail(f"{name}: unsafe local path or symbolic link: {raw}")
+        parts = remote.split("/")
+        if any(p in ("", ".", "..") or ":" in p or "\\" in p for p in parts) or parts[0].casefold() == HISTORY.casefold():
+            fail(f"{name}: use a dedicated, relative cloud folder outside {HISTORY}.")
+        cloud = PurePosixPath(remote)
+        for other, (other_local, other_remote) in result.items():
+            if overlap(path, other_local) or overlap(PurePosixPath(str(cloud).casefold()), PurePosixPath(str(other_remote).casefold())):
+                fail(f"Profiles {name} and {other} overlap; keep them independent.")
+        result[name] = (path, cloud)
+    return result
+
+def rclone(args, capture=False):
+    print("+ rclone " + " ".join(repr(str(x)) for x in args), flush=True)
+    command = ["rclone", *map(str, args)]
+    result = subprocess.run(command, stdout=subprocess.PIPE if capture else None, text=True)
+    if result.returncode:
+        fail(f"rclone exited {result.returncode}; stopping. Inspect any printed recovery path before retrying.")
+    return result.stdout if capture else None
+
+def local_tree(path, direction):
+    if not path.exists():
+        if path.is_symlink() or direction == "upload":
+            fail(f"Local source is missing: {path}")
+        # Download may create a new directory but not replace an existing file.
+        existing = next((p for p in path.parents if p.exists()), None)
+        if existing is None or not existing.is_dir():
+            fail(f"Invalid local destination parent: {path}")
+        return
+    if not path.is_dir():
+        fail(f"Not a local directory: {path}")
+    # Do not traverse or overwrite symlinks or special files silently.
+    def walk_error(exc):
+        raise exc
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+        for entry in dirs + files:
+            item = Path(root) / entry
+            if item.is_symlink() or not (item.is_file() or item.is_dir()):
+                fail(f"Symlink/special file found: {item}; remove it from this profile before continuing.")
+
+def select(profiles, names):
+    if not names:
+        for i, (name, (path, remote)) in enumerate(profiles.items(), 1):
+            print(f"{i}. {name}: {path} <-> {REMOTE}:{remote}")
+        items = input("Select folder numbers (space separated): ").split()
+        keys = list(profiles)
+        if not items or any(not x.isdigit() or not 1 <= int(x) <= len(keys) for x in items):
+            fail("No valid folder selection.")
+        names = [keys[int(x) - 1] for x in items]
+    if any(name not in profiles for name in names):
+        fail("Unknown profile. Use proton-sync list.")
+    if len(set(names)) != len(names):
+        fail("Duplicate folder selection.")
+    return names
+
+def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
+    local_tree(path, direction)
+    remote_path = f"{REMOTE}:{cloud}"
+    source, destination = (str(path), remote_path) if direction == "upload" else (remote_path, str(path))
+    # Never allow an empty or unreadable source to erase a destination.
+    # lsf validates the actual remote source, too.
+    source_files = rclone(["lsf", source, "--recursive", "--files-only"], capture=True)
+    if not source_files.strip():
+        fail(f"Source has no files: {source}. No changes applied.")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:10]
+    if direction == "upload":
+        archive = f"{REMOTE}:{HISTORY}/{name}/{stamp}"
+    else:
+        archive = str(STATE / "recovery" / name / stamp)
+    command = ["sync" if mirror else "copy", source, destination,
+               "--checksum", "--create-empty-src-dirs", "--progress",
+               "--log-level", "INFO", "--backup-dir", archive]
+    if mirror:
+        command += ["--max-delete", str(MAX_MIRROR_DELETIONS), "--delete-after"]
+    print(f"\n{direction.upper()} {'MIRROR' if mirror else 'COPY'}: {name}\nSOURCE: {source}\nDESTINATION: {destination}\nRECOVERY: {archive}")
+    print("Mirror can remove destination-only files." if mirror else "Copy retains destination-only files.")
+    print("Replaced files (and mirror deletions) are archived at the recovery path.")
+    rclone(command + ["--dry-run"])
+    if preview_only:
+        print("Preview only; no files transferred.")
+        return
+    phrase = f"{direction.upper()} {'MIRROR' if mirror else 'COPY'} {name}"
+    if input(f"Review preview. Type {phrase} to proceed: ") != phrase:
+        fail("Cancelled; no transfer performed for this folder.")
+    # Revalidate local path and source immediately before writing.
+    local_tree(path, direction)
+    if not rclone(["lsf", source, "--recursive", "--files-only"], capture=True).strip():
+        fail("Source became empty; cancelled.")
+    rclone(command)
+    check = ["check", source, destination]
+    if not mirror:
+        check += ["--one-way"]
+    if full_verify:
+        check += ["--download"]
+    rclone(check)
+    print(f"VERIFIED: {name}. Recovery path (if any files were archived): {archive}")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("direction", choices=["upload", "download", "list"], nargs="?")
+    parser.add_argument("folders", nargs="*", help="Profile names; omit for interactive selection.")
+    parser.add_argument("--mirror", action="store_true", help="Exact one-way mirror, including destination deletions; archive changed/deleted files.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview only; no confirmation or transfer.")
+    parser.add_argument("--full-verify", action="store_true", help="Read both sides to verify file contents, even without common hashes.")
+    args = parser.parse_args()
+    pairs = profiles()
+    if args.direction == "list":
+        for name, (local, remote) in pairs.items():
+            print(f"{name}: {local} <-> {REMOTE}:{remote}")
+        return
+    if not shutil.which("rclone"):
+        fail("rclone is not installed.")
+    direction = args.direction
+    if not direction:
+        direction = input("Direction (upload/download): ").strip().lower()
+        if direction not in ("upload", "download"):
+            fail("Cancelled: choose upload or download.")
+    names = select(pairs, args.folders)
+    os.umask(0o077)
+    if STATE.resolve() != STATE:
+        fail(f"State directory must not be a symlink: {STATE}")
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STATE.chmod(0o700)
+    with (STATE / "operation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("Another proton-sync operation is running.")
+        if f"{REMOTE}:" not in rclone(["listremotes"], capture=True).splitlines():
+            fail(f"Configured remote {REMOTE}: not found.")
+        for name in names:
+            transfer(name, *pairs[name], direction, args.mirror, args.dry_run, args.full_verify)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (SafetyError, OSError, EOFError, KeyboardInterrupt) as exc:
+        print(f"Stopped: {exc or 'cancelled'}", file=sys.stderr)
+        sys.exit(1)
