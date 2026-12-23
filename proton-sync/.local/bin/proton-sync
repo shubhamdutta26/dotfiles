@@ -2,6 +2,7 @@
 """Manual one-way Proton Drive transfers with destination recovery history."""
 import argparse
 import fcntl
+from fnmatch import fnmatchcase
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -25,6 +26,46 @@ FOLDERS = {
     "softwares": ("~/Documents/07_Softwares", "07_Softwares"),
 }
 HISTORY = "_proton-sync-history"
+
+# Exclusions apply at every directory depth and to both directions.
+# Use simple basename globs; append / for a directory and all its contents.
+DEFAULT_EXCLUDES = (
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+    "Icon?",
+    "*.tmp",
+    "*.temp",
+    "*.swp",
+    "*.bak",
+    "~$*",
+    ".Trash*",
+    ".Trashes",
+    ".Rhistory",
+    "*.pyc",
+    ".git/",
+    ".svn/",
+    "node_modules/",
+    "__pycache__/",
+    ".cache/",
+    ".venv/",
+    ".quarto/",
+    ".Rproj.user/",
+)
+
+def exclusion_patterns():
+    files = tuple(p for p in DEFAULT_EXCLUDES if not p.endswith("/"))
+    directories = tuple(p[:-1] for p in DEFAULT_EXCLUDES if p.endswith("/"))
+    # Trash can be a file or a directory; exclude both explicitly.
+    directories += tuple(p for p in files if p.startswith(".Trash"))
+    return files, directories
+
+def exclusion_args():
+    files, directories = exclusion_patterns()
+    # /** excludes all contents recursively, including at nested depths.
+    return [arg for pattern in (*files, *(p + "/**" for p in directories))
+            for arg in ("--exclude", pattern)]
+
 MAX_MIRROR_DELETIONS = 25
 HOME = Path.home().resolve()
 STATE = HOME / ".local/share/proton-sync"
@@ -81,7 +122,12 @@ def local_tree(path, direction):
     # Do not traverse or overwrite symlinks or special files silently.
     def walk_error(exc):
         raise exc
+    file_patterns, dir_patterns = exclusion_patterns()
     for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
+        # Do not descend into excluded cache/dependency directories, which
+        # commonly contain symlinks. Keep the guard for all included entries.
+        dirs[:] = [d for d in dirs if not any(fnmatchcase(d, p) for p in dir_patterns)]
+        files = [f for f in files if not any(fnmatchcase(f, p) for p in file_patterns)]
         for entry in dirs + files:
             item = Path(root) / entry
             if item.is_symlink() or not (item.is_file() or item.is_dir()):
@@ -108,9 +154,11 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
     source, destination = (str(path), remote_path) if direction == "upload" else (remote_path, str(path))
     # Never allow an empty or unreadable source to erase a destination.
     # lsf validates the actual remote source, too.
-    source_files = rclone(["lsf", source, "--recursive", "--files-only"], capture=True)
+    filters = exclusion_args()
+    source_listing = ["lsf", source, "--recursive", "--files-only", *filters]
+    source_files = rclone(source_listing, capture=True)
     if not source_files.strip():
-        fail(f"Source has no files: {source}. No changes applied.")
+        fail(f"Source has no included files: {source}. No changes applied.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:10]
     if direction == "upload":
         archive = f"{REMOTE}:{HISTORY}/{name}/{stamp}"
@@ -118,7 +166,8 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
         archive = str(STATE / "recovery" / name / stamp)
     command = ["sync" if mirror else "copy", source, destination,
                "--checksum", "--create-empty-src-dirs", "--progress",
-               "--log-level", "INFO", "--backup-dir", archive]
+               "--log-level", "INFO", "--backup-dir", archive,
+               "--delete-excluded=false", *filters]
     if mirror:
         command += ["--max-delete", str(MAX_MIRROR_DELETIONS), "--delete-after"]
     print(f"\n{direction.upper()} {'MIRROR' if mirror else 'COPY'}: {name}\nSOURCE: {source}\nDESTINATION: {destination}\nRECOVERY: {archive}")
@@ -133,10 +182,10 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
         fail("Cancelled; no transfer performed for this folder.")
     # Revalidate local path and source immediately before writing.
     local_tree(path, direction)
-    if not rclone(["lsf", source, "--recursive", "--files-only"], capture=True).strip():
-        fail("Source became empty; cancelled.")
+    if not rclone(source_listing, capture=True).strip():
+        fail("Source has no included files; cancelled.")
     rclone(command)
-    check = ["check", source, destination]
+    check = ["check", source, destination, *filters]
     if not mirror:
         check += ["--one-way"]
     if full_verify:
