@@ -1,0 +1,9 @@
+# Only .local/bin/cloud-backup is installed into the home directory.
+^/README\.md$
+^/migrate\.py$
+^/tests$
+^/\.gitignore$
+\.git
+__pycache__
+.*\.pyc
+.+~
