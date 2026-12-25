@@ -21,7 +21,7 @@ FOLDERS = {
     "work": ("~/Documents/02_Work", "02_Work"),
     "documents": ("~/Documents/03_Documents", "03_Documents"),
     "dsfe": ("~/Documents/04_DSFE", "04_DSFE"),
-    "job": ("~/Documents/05_Job-search", "05_Job-search"),
+    "jobs": ("~/Documents/05_Job-search", "05_Job-search"),
     "books": ("~/Documents/06_Books", "06_Books"),
     "softwares": ("~/Documents/07_Softwares", "07_Softwares"),
 }
