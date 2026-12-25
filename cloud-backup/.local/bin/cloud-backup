@@ -1,0 +1,1676 @@
+#!/usr/bin/env python3
+"""Manual, client-side encrypted, incremental Restic multi-cloud backups."""
+
+import argparse
+import contextlib
+from collections import deque
+import datetime as dt
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import warnings
+from dataclasses import dataclass
+
+VERSION = "1.1.0"
+KEEP = 20
+CLOUDS = ("dropbox", "onedrive", "gdrive")
+REPOS = ("local", *CLOUDS)
+MANAGED = "cloud-backup-managed"
+PENDING = "cloud-backup-pending"
+RUN_PREFIX = "cloud-backup-run-"
+HEX_ID = re.compile(r"[a-f0-9]{64}\Z")
+RUN_ID = re.compile(r"cloud-backup-run-[a-f0-9]{32}\Z")
+AUDIT_LOG = None
+DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cloud-backup/config.json"
+
+
+class Error(Exception):
+    pass
+
+
+class CommandError(Error):
+    def __init__(self, label, code, detail=None):
+        self.code = code
+        message = f"{label} failed (exit {code})"
+        super().__init__(f"{message}: {detail}" if detail else message)
+
+
+def safe_display(value):
+    """Show untrusted text literally, never as terminal control sequences."""
+    return "".join(
+        char if char.isprintable() else ascii(char)[1:-1]
+        for char in str(value)
+    )
+
+
+class Terminal:
+    """Presentation only; never invokes commands or changes backup state."""
+
+    STYLES = {
+        "title": "1;36",
+        "section": "1;36",
+        "info": "36",
+        "step": "1;36",
+        "success": "1;32",
+        "warning": "1;33",
+        "error": "1;31",
+    }
+    LABELS = {
+        "info": "INFO",
+        "step": "STEP",
+        "success": "OK",
+        "warning": "WARN",
+        "error": "FAIL",
+    }
+
+    def __init__(self, no_color=False):
+        self.no_color = no_color
+
+    def color_enabled(self, stream):
+        return (
+            stream.isatty()
+            and not self.no_color
+            and "NO_COLOR" not in os.environ
+            and os.environ.get("TERM", "").lower() not in ("", "dumb")
+        )
+
+    def style(self, text, kind, stream):
+        code = self.STYLES.get(kind)
+        if code and self.color_enabled(stream):
+            return f"\033[{code}m{text}\033[0m"
+        return text
+
+    def write(self, message, *, kind=None, gap=False, stream=None):
+        stream = sys.stdout if stream is None else stream
+        message = safe_display(message)
+        if gap:
+            print(file=stream)
+        if stream.isatty():
+            if kind == "section":
+                message = self.style(message, "section", stream)
+            elif kind in self.LABELS:
+                label = f"[{self.LABELS[kind]:^6}]"
+                message = f"{self.style(label, kind, stream)} {message}"
+        print(message, file=stream, flush=True)
+
+    def table(self, headers, rows, *, status_column=None, status_kinds=None):
+        """A readable plain table, with a vertical fallback for narrow terminals."""
+        headers = tuple(safe_display(h) for h in headers)
+        rows = [tuple(safe_display(cell) for cell in row) for row in rows]
+        widths = [max([len(header), *(len(row[i]) for row in rows)])
+                  for i, header in enumerate(headers)]
+        status_kinds = status_kinds or {}
+        narrow = sys.stdout.isatty() and sum(widths) + 2 * (len(widths) - 1) > shutil.get_terminal_size().columns
+        if narrow:
+            for row in rows:
+                for i, (header, cell) in enumerate(zip(headers, row)):
+                    value = self.style(cell, status_kinds.get(cell), sys.stdout) if i == status_column else cell
+                    print(f"  {header}: {value}")
+                print()
+        else:
+            print(self.style("  ".join(h.ljust(w) for h, w in zip(headers, widths)).rstrip(),
+                             "section", sys.stdout))
+            print("  ".join("-" * w for w in widths))
+            for row in rows:
+                cells = []
+                for i, (cell, width) in enumerate(zip(row, widths)):
+                    value = cell.ljust(width) if i < len(widths) - 1 else cell
+                    if i == status_column:
+                        value = self.style(value, status_kinds.get(cell), sys.stdout)
+                    cells.append(value)
+                print("  ".join(cells), flush=True)
+        sys.stdout.flush()
+
+    def banner(self, action):
+        # Keep redirected output compatible with the original CLI and audit logs.
+        if not sys.stdout.isatty():
+            return
+        title = self.style("Cloud Backup", "title", sys.stdout)
+        print(f"\n{title}  v{VERSION}")
+        print("Encrypted, incremental multi-cloud backups")
+        print("-" * 48)
+        print(f"Operation: {safe_display(action)}", flush=True)
+
+
+TERMINAL = Terminal()
+
+
+def log_message(msg):
+    """Keep audit records plain and independent of the terminal layout."""
+    if AUDIT_LOG is not None:
+        timestamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        AUDIT_LOG.write(f"{timestamp} {safe_display(msg)}\n")
+        AUDIT_LOG.flush()
+
+
+def say(msg, *, kind=None, gap=False):
+    """Write a formatted terminal message and an independent plain audit entry."""
+    TERMINAL.write(msg, kind=kind, gap=gap)
+    log_message(msg)
+
+
+@contextlib.contextmanager
+def audit_log(directory):
+    global AUDIT_LOG
+    path = directory / "operation.log"
+    fd = open_private_file(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY)
+    with os.fdopen(fd, "a", encoding="utf-8") as stream:
+        AUDIT_LOG = stream
+        try:
+            yield
+        except (Error, OSError, ValueError) as exc:
+            log_message(f"ERROR: {exc}")
+            raise
+        except KeyboardInterrupt:
+            log_message("Interrupted.")
+            raise
+        finally:
+            AUDIT_LOG = None
+
+
+def absolute_path(value):
+    if not isinstance(value, str) or not value or "\0" in value or "\n" in value:
+        raise Error("Expected a nonempty absolute path")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise Error(f"Not an absolute path: {value}")
+    return path.resolve()
+
+
+def overlaps(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+def check_private_stat(info, path, directory=False):
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Error(f"Must be a private, user-owned {'directory' if directory else 'file'}: {path}")
+    if not directory and info.st_nlink != 1:
+        raise Error(f"Private file must not be hard-linked: {path}")
+
+
+def check_private(path, directory=False):
+    check_private_stat(path.lstat(), path, directory)
+
+
+def open_private_file(path, flags):
+    """Open a regular, private, single-link file without following symlinks."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    try:
+        check_private_stat(os.fstat(fd), path)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def private_dir(path):
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    check_private(path, directory=True)
+
+
+def atomic_json(path, data):
+    if path.exists() or path.is_symlink():
+        check_private(path)
+    fd, name = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        dirfd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def atomic_create_json(path, data):
+    """Create a private JSON file atomically, refusing existing files and symlinks."""
+    fd, name = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # A hard link publishes the finished file only if the destination is absent.
+        # Unlike os.replace(), this cannot overwrite a concurrently created config.
+        try:
+            os.link(name, path, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise Error(f"Configuration already exists: {path}; not overwritten") from exc
+        dirfd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Error("Duplicate key in JSON object")
+        result[key] = value
+    return result
+
+
+def invalid_json_constant(value):
+    raise Error("Non-standard numeric constant in JSON")
+
+
+def read_json(path):
+    try:
+        fd = open_private_file(path, os.O_RDONLY)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            return json.load(stream, object_pairs_hook=unique_json_object,
+                             parse_constant=invalid_json_constant)
+    except (ValueError, OSError) as exc:
+        raise Error(f"Cannot read JSON: {path}: {exc}") from exc
+
+
+def cache_root():
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "cloud-backup"
+
+
+def rclone_config_path():
+    return absolute_path(os.environ.get("RCLONE_CONFIG", str(
+        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rclone/rclone.conf"
+    )))
+
+
+def sample_config():
+    return {
+        "sources": ["~/Documents/REPLACE_WITH_YOUR_FOLDER"],
+        "exclude_patterns": [],
+        "local_repository": "~/.local/share/cloud-backup/repository",
+        "remotes": {
+            "dropbox": "dropbox:EncryptedBackups/arch-pc",
+            "onedrive": "onedrive:EncryptedBackups/arch-pc",
+            "gdrive": "gdrive:EncryptedBackups/arch-pc",
+        },
+        "retention_enabled": False,
+    }
+
+
+@dataclass
+class Config:
+    path: Path
+    sources: list
+    excludes: list
+    local: Path
+    remotes: dict
+    retention: bool
+
+    @classmethod
+    def load(cls, path):
+        return cls.from_raw(path, read_json(path))
+
+    @classmethod
+    def from_raw(cls, path, raw):
+        """Use the same validation for existing files and unsaved wizard input."""
+        if not isinstance(raw, dict) or set(raw) != set(sample_config()):
+            raise Error("Config must contain exactly the fields from init-config")
+        if not isinstance(raw["sources"], list) or not raw["sources"]:
+            raise Error("Select at least one source directory")
+        sources = [absolute_path(x) for x in raw["sources"]]
+        local = absolute_path(raw["local_repository"])
+        if local == Path("/") or local == Path.home().resolve():
+            raise Error("Choose a dedicated local repository directory")
+        excluded = raw["exclude_patterns"]
+        if not isinstance(excluded, list) or any(not isinstance(x, str) or not x or "\0" in x or "\n" in x for x in excluded):
+            raise Error("exclude_patterns must be a list of nonempty strings")
+        if type(raw["retention_enabled"]) is not bool:
+            raise Error("retention_enabled must be true or false")
+        remotes = raw["remotes"]
+        if not isinstance(remotes, dict) or set(remotes) != set(CLOUDS):
+            raise Error("Exactly dropbox, onedrive and gdrive remotes are required")
+        names = set()
+        for value in remotes.values():
+            if not isinstance(value, str) or "\0" in value or not re.fullmatch(r"[A-Za-z0-9_-]+:[^:\r\n\\]+", value):
+                raise Error("Use named rclone remotes with a dedicated relative directory")
+            name, remote_path = value.split(":", 1)
+            if name.casefold() in names:
+                raise Error("Each provider must use a different named rclone remote")
+            names.add(name.casefold())
+            pieces = remote_path.split("/")
+            if len(pieces) < 2 or any(p in ("", ".", "..") or p != p.strip() for p in pieces):
+                raise Error("Remote paths must be dedicated nested directories, not roots")
+        cache = cache_root()
+        rclone_config = rclone_config_path()
+        protected = [local, path.parent.resolve(), cache.resolve(), rclone_config]
+        if any(overlaps(local, p) for p in protected[1:]):
+            raise Error("Local repository must not overlap the configuration or cache")
+        for i, source in enumerate(sources):
+            if any(overlaps(source, p) for p in protected):
+                raise Error(f"Source overlaps backup repository, configuration, or cache: {source}")
+            if any(overlaps(source, other) for other in sources[:i]):
+                raise Error(f"Duplicate or nested source directories: {source}")
+        return cls(path, sources, excluded, local, remotes, raw["retention_enabled"])
+
+    def repo(self, name):
+        return str(self.local) if name == "local" else "rclone:" + self.remotes[name]
+
+    def validate_sources(self):
+        for source in self.sources:
+            if not source.is_dir():
+                raise Error(f"Source missing or not a directory: {source}")
+
+
+@contextlib.contextmanager
+def exclusive_lock(config_dir):
+    path = config_dir / "operation.lock"
+    fd = open_private_file(path, os.O_CREAT | os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Error("Another cloud-backup operation is running") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+# Suppress inherited settings that can request sensitive traces or write extra logs.
+UNSAFE_TRACE_ENV = frozenset({
+    "DEBUG_LOG", "DEBUG_FILES", "RCLONE_DUMP", "RCLONE_DUMP_HEADERS",
+    "RCLONE_DUMP_BODIES", "RCLONE_DUMP_AUTH", "RCLONE_LOG_FILE",
+})
+
+
+def subprocess_environment():
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("RESTIC_") and k not in UNSAFE_TRACE_ENV}
+
+
+def validate_password_value(value):
+    if not value:
+        raise Error("Empty password not allowed")
+    if value != value.strip() or "\0" in value or "\n" in value or "\r" in value:
+        # Restic password files can trim whitespace. Never silently change the key.
+        raise Error("This password cannot safely be passed through a Restic password file. "
+                    "Use the previous version for recovery if the password has leading/trailing whitespace.")
+
+
+def seal_password_fd(fd):
+    """Linux UAPI constants are stable even on Python builds without the names."""
+    if not sys.platform.startswith("linux"):
+        raise Error("Linux anonymous password-file support is required")
+    add_seals = getattr(fcntl, "F_ADD_SEALS", 1033)
+    get_seals = getattr(fcntl, "F_GET_SEALS", 1034)
+    seals = (getattr(fcntl, "F_SEAL_SEAL", 0x0001) |
+             getattr(fcntl, "F_SEAL_SHRINK", 0x0002) |
+             getattr(fcntl, "F_SEAL_GROW", 0x0004) |
+             getattr(fcntl, "F_SEAL_WRITE", 0x0008))
+    fcntl.fcntl(fd, add_seals, seals)
+    if fcntl.fcntl(fd, get_seals) & seals != seals:
+        raise Error("Could not seal the anonymous password file")
+
+
+class Runner:
+    """Operation-scoped authentication through a private, anonymous Linux memfd."""
+
+    def __init__(self, password):
+        validate_password_value(password)
+        self._secret = password
+        self._password_fd = None
+        self.env = subprocess_environment()
+
+    def __enter__(self):
+        if self._password_fd is not None or not self._secret:
+            raise Error("Password-file sessions cannot be reused")
+        try:
+            if not hasattr(os, "memfd_create"):
+                raise Error("Linux anonymous password-file support is unavailable; refusing plaintext fallback")
+            self._password_fd = os.memfd_create("cloud-backup-password", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            os.fchmod(self._password_fd, 0o600)
+            with os.fdopen(os.dup(self._password_fd), "wb") as stream:
+                stream.write(self._secret.encode("utf-8"))
+            os.lseek(self._password_fd, 0, os.SEEK_SET)
+            # Prevent accidental modification of the anonymous secret.
+            seal_password_fd(self._password_fd)
+            os.fchmod(self._password_fd, 0o400)
+            path = f"/proc/{os.getpid()}/fd/{self._password_fd}"
+            # Verify the descriptor path is available before invoking any command.
+            if not Path(path).is_file():
+                raise Error("The Linux /proc password-file reference is unavailable")
+            cache = cache_root() / "restic"
+            private_dir(cache)
+            self.env["RESTIC_CACHE_DIR"] = str(cache)
+            self.env["RESTIC_PASSWORD_FILE"] = path
+            self.env["RESTIC_FROM_PASSWORD_FILE"] = path
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        fd, self._password_fd = self._password_fd, None
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            self.env.pop("RESTIC_PASSWORD_FILE", None)
+            self.env.pop("RESTIC_FROM_PASSWORD_FILE", None)
+            self._secret = ""
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def run(self, cmd, *, capture=False, allow=(0,), restic=True):
+        if restic and self._password_fd is None:
+            raise Error("No active Restic password-file session")
+        env = self.env if restic else {k: v for k, v in self.env.items() if not k.startswith("RESTIC_")}
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE if capture else None,
+                                stderr=subprocess.PIPE if capture else None, text=True, check=False)
+        failed = result.returncode not in allow
+        detail = None
+        if capture and result.stderr:
+            detail = self.display_diagnostics(result.stderr, failed=failed, restic=restic)
+        if failed:
+            raise CommandError(f"{cmd[0]} {cmd[3] if restic and len(cmd) > 3 else cmd[1]}",
+                               result.returncode, detail)
+        return result
+
+    def display_diagnostics(self, stderr, *, failed, restic):
+        """Unwrap JSON diagnostics without logging external stderr or credentials."""
+        detail = None
+        secret = self._secret
+        for line in stderr.splitlines():
+            if not line.strip():
+                continue
+            message = line
+            try:
+                data = json.loads(line)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and isinstance(data.get("message"), str):
+                message = data["message"]
+            if failed and restic and message.strip().casefold() in (
+                "fatal: wrong password or no key found",
+                "wrong password or no key found",
+            ):
+                # This static explanation can safely be included in the audit log.
+                detail = "Wrong password or no key found. Retry with the existing repository password."
+                continue
+            if secret:
+                message = message.replace(secret, "[REDACTED]")
+            TERMINAL.write(message, kind="error" if failed else "warning", stream=sys.stderr)
+        return detail
+
+    def restic(self, repo, *args, capture=False):
+        return self.run(["restic", "-r", repo, *args], capture=capture)
+
+    def json(self, repo, *args):
+        result = self.restic(repo, *args, capture=True)
+        try:
+            return json.loads(result.stdout)
+        except ValueError as exc:
+            raise Error("Restic returned invalid JSON") from exc
+
+    def remote_empty(self, remote):
+        result = self.run(["rclone", "lsjson", "--max-depth", "1", remote],
+                          capture=True, allow=(0, 3), restic=False)
+        if result.returncode == 3:
+            return True
+        try:
+            items = json.loads(result.stdout)
+        except ValueError as exc:
+            raise Error("Cannot confirm empty remote directory") from exc
+        return isinstance(items, list) and not items
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    id: str
+    run: str
+    status: str
+    tree: str
+    time: dt.datetime
+
+    @classmethod
+    def parse(cls, item):
+        if not isinstance(item, dict):
+            raise Error("Unexpected snapshot entry")
+        tags = item.get("tags") or []
+        if not isinstance(tags, list) or any(not isinstance(t, str) for t in tags):
+            raise Error("Unexpected snapshot tags")
+        runs = [t for t in tags if RUN_ID.fullmatch(t)]
+        statuses = [t for t in tags if t in (MANAGED, PENDING)]
+        if len(runs) != 1 or len(statuses) != 1 or len(tags) != 2:
+            raise Error("Foreign or ambiguous snapshot in a dedicated repository; refusing operation")
+        sid, tree = item.get("id"), item.get("tree")
+        if not isinstance(sid, str) or not HEX_ID.fullmatch(sid) or not isinstance(tree, str) or not HEX_ID.fullmatch(tree):
+            raise Error("Unexpected snapshot ID or tree ID")
+        try:
+            stamp = dt.datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ValueError("Missing timezone")
+        except (ValueError, KeyError, AttributeError) as exc:
+            raise Error("Invalid snapshot time") from exc
+        return cls(sid, runs[0], statuses[0], tree, stamp)
+
+    def signature(self):
+        return self.tree, self.time
+
+
+def approved(snapshots):
+    return sorted([s for s in snapshots if s.status == MANAGED], key=lambda x: (x.time, x.run))
+
+
+def format_stamp(stamp):
+    # Retain the recorded offset, but omit the noisy ISO separator/fractional seconds.
+    return stamp.strftime("%Y-%m-%d %H:%M %z")
+
+
+def format_duration(seconds):
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}h {minutes:02d}m {secs:02d}s" if hours else f"{minutes}m {secs:02d}s"
+
+
+class BackupProgress:
+    """Track actual completed stages without estimating transfer percentages."""
+
+    KINDS = {
+        "Complete": "success",
+        "Checked": "info",
+        "Failed": "error",
+        "Interrupted": "warning",
+        "Working": "step",
+    }
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.rows = {name: ("Not attempted", "-") for name in REPOS}
+
+    def step(self, name, detail):
+        self.rows[name] = ("Working", detail)
+        say(f"[{REPOS.index(name) + 1}/{len(REPOS)}] {PROVIDER_LABELS[name]}: {detail}",
+            kind="step")
+
+    def set(self, name, state, detail):
+        self.rows[name] = (state, detail)
+
+    def finish_active(self, state):
+        for name, (current, detail) in self.rows.items():
+            if current == "Working":
+                self.rows[name] = (state, detail)
+
+    def summary(self):
+        completed = sum(state == "Complete" for state, _ in self.rows.values())
+        elapsed = format_duration(time.monotonic() - self.started)
+        say("Backup operation summary", kind="section", gap=True)
+        TERMINAL.table(("Repository", "Result", "Last stage"), [
+            (PROVIDER_LABELS[name], *self.rows[name]) for name in REPOS
+        ], status_column=1, status_kinds=self.KINDS)
+        for name, (state, detail) in self.rows.items():
+            log_message(f"Summary: {name}: {state} — {detail}")
+        say(f"Repositories completed: {completed} / {len(REPOS)} | Duration: {elapsed}",
+            kind="success" if completed == len(REPOS) else "warning")
+
+
+def read_identities(config):
+    path = config.path.parent / "repositories.json"
+    state = read_json(path) if path.exists() or path.is_symlink() else {}
+    if not isinstance(state, dict) or not set(state).issubset(REPOS):
+        raise Error("Invalid repository identity file")
+    for entry in state.values():
+        if (not isinstance(entry, dict) or set(entry) != {"location", "id"}
+                or not isinstance(entry["location"], str) or not isinstance(entry["id"], str)
+                or not HEX_ID.fullmatch(entry["id"])):
+            raise Error("Invalid repository identity entry")
+    if len({entry["id"] for entry in state.values()}) != len(state):
+        raise Error("Duplicate repository identity")
+    return state
+
+
+class Backup:
+    def __init__(self, config, runner):
+        self.config, self.runner = config, runner
+        self.progress = BackupProgress()
+        self.state_path = config.path.parent / "repositories.json"
+        self.state = read_identities(config)
+
+
+    def guard_local(self, name):
+        if name == "local":
+            check_private(self.config.local, directory=True)
+
+    def r(self, name, *args, **kwargs):
+        self.guard_local(name)
+        return self.runner.restic(self.config.repo(name), *args, **kwargs)
+
+    def repo_id(self, name):
+        self.guard_local(name)
+        data = self.runner.json(self.config.repo(name), "cat", "config")
+        value = data.get("id") if isinstance(data, dict) else None
+        if not isinstance(value, str) or not HEX_ID.fullmatch(value):
+            raise Error(f"Invalid repository ID: {name}")
+        return value
+
+    def bind_existing(self, name):
+        entry = self.state.get(name)
+        if not isinstance(entry, dict) or entry.get("location") != self.config.repo(name):
+            raise Error(f"{name}: repository not initialized by this configuration; run init first")
+        if entry.get("id") != self.repo_id(name):
+            raise Error(f"{name}: repository identity mismatch; no writes allowed")
+
+    def init(self):
+        for name in REPOS:
+            say(f"Initializing/checking {name} ...", kind="step")
+            if name in self.state:
+                self.bind_existing(name)
+                continue
+            if name == "local":
+                private_dir(self.config.local)
+                if any(self.config.local.iterdir()):
+                    raise Error("Local repository directory is not empty; will not adopt or overwrite it")
+                self.r(name, "init", "--repository-version", "2")
+            else:
+                if not self.runner.remote_empty(self.config.remotes[name]):
+                    raise Error(f"{name}: remote directory is not empty; will not adopt or overwrite it")
+                self.r(name, "init", "--repository-version", "2", "--from-repo",
+                       self.config.repo("local"), "--copy-chunker-params")
+            identity = self.repo_id(name)
+            if identity in [entry.get("id") for entry in self.state.values()]:
+                raise Error("Repository ID is not independent")
+            self.state[name] = {"location": self.config.repo(name), "id": identity}
+            atomic_json(self.state_path, self.state)
+        say("All four encrypted repositories initialized. Retention is controlled by config.json.", kind="success")
+
+    def snapshots(self, name):
+        self.guard_local(name)
+        data = self.runner.json(self.config.repo(name), "snapshots", "--json")
+        if data is None:  # Older Restic can emit null for an empty repository.
+            data = []
+        if not isinstance(data, list):
+            raise Error(f"{name}: invalid snapshot list")
+        snaps = [Snapshot.parse(item) for item in data]
+        seen = set()
+        for snap in snaps:
+            if snap.run in seen:
+                raise Error(f"{name}: duplicate run identifier; stop and inspect the repository")
+            seen.add(snap.run)
+            if name != "local" and snap.status != MANAGED:
+                raise Error(f"{name}: unexpected pending snapshot in cloud repository")
+        return snaps
+
+    def make_snapshot(self):
+        self.progress.step("local", "Checking sources and repository identity")
+        self.config.validate_sources()
+        self.bind_existing("local")
+        current = self.snapshots("local")
+        if any(s.status == PENDING for s in current):
+            say("WARNING: unfinished local snapshots are retained and will not be copied or expired.", kind="warning")
+        run = RUN_PREFIX + uuid.uuid4().hex
+        args = ["backup", "--tag", PENDING, "--tag", run]
+        # Source paths are passed as argv tokens; no shell evaluation.
+        for pattern in self.config.excludes:
+            args.extend(["--exclude", pattern])
+        args.extend(["--", *map(str, self.config.sources)])
+        self.progress.step("local", "Creating encrypted local snapshot")
+        try:
+            self.r("local", *args)
+        except CommandError:
+            say("Backup was not complete. No cloud upload or retention was attempted.", kind="error")
+            raise
+        self.progress.step("local", "Confirming and approving the completed snapshot")
+        pending = [s for s in self.snapshots("local") if s.run == run and s.status == PENDING]
+        if len(pending) != 1:
+            raise Error("Could not identify exactly one completed local snapshot")
+        # Approve only after Restic reports exit 0. Interrupted/partial backups stay pending.
+        self.r("local", "tag", "--add", MANAGED, "--remove", PENDING, pending[0].id)
+        final = [s for s in self.snapshots("local") if s.run == run and s.status == MANAGED]
+        if len(final) != 1 or final[0].signature() != pending[0].signature():
+            raise Error("Completed snapshot could not be approved")
+        say(f"Approved local snapshot: {final[0].id[:12]}", kind="success")
+        self.progress.set("local", "Working", "Snapshot approved; repository check pending")
+        return run
+
+    def check(self, name, full=False):
+        args = ["check"]
+        if full:
+            args.append("--read-data")
+        self.r(name, *args)
+
+    def retain(self, name, protected_run):
+        if not self.config.retention:
+            say(f"{name}: retention disabled pending recovery test.", kind="info")
+            return
+        self.bind_existing(name)
+        snaps = approved(self.snapshots(name))
+        keep = snaps[-KEEP:]
+        if protected_run not in {s.run for s in keep}:
+            raise Error(f"{name}: latest copied run is not in retention set; check system clock")
+        old = snaps[:-KEEP]
+        if old:
+            say(f"{name}: expiring {len(old)} old successful snapshot(s); retaining {KEEP}.", kind="step")
+            # Pass exact snapshot IDs, not a broad file deletion or directory sync.
+            self.r(name, "forget", "--prune", *[s.id for s in old])
+            self.check(name)
+            after = approved(self.snapshots(name))
+            if {s.run for s in after} != {s.run for s in keep}:
+                raise Error(f"{name}: unexpected retention result")
+        else:
+            say(f"{name}: {len(snaps)} successful snapshot(s); nothing to expire.", kind="info")
+
+    def sync(self, new_run=None):
+        self.progress.step("local", "Checking repository identity and integrity")
+        self.bind_existing("local")
+        self.check("local")
+        self.progress.step("local", "Selecting approved snapshots for replication")
+        snaps = approved(self.snapshots("local"))
+        if not snaps:
+            raise Error("No successful local snapshot to copy")
+        selected = snaps[-KEEP:] if self.config.retention else snaps
+        latest_run = selected[-1].run
+        if new_run is not None and new_run != latest_run:
+            # A rolled-back clock must not cause a newly created snapshot to be expired.
+            raise Error("The new snapshot is not the most recent by time; check the system clock before syncing")
+        self.progress.set("local", "Checked",
+                          "Check passed; retention deferred" if self.config.retention else "Check passed; retention disabled")
+        say("Local repository check passed.", kind="success")
+        errors = []
+        for name in CLOUDS:
+            try:
+                say(f"=== {PROVIDER_LABELS[name]} ===", kind="section", gap=True)
+                self.progress.step(name, "Checking repository identity and existing snapshots")
+                self.bind_existing(name)
+                remote = {s.run: s for s in self.snapshots(name)}
+                for source in selected:
+                    existing = remote.get(source.run)
+                    if existing and existing.signature() != source.signature():
+                        raise Error(f"{name}: matching run has different snapshot content or time")
+                missing = [s.id for s in selected if s.run not in remote]
+                if missing:
+                    self.progress.step(name, f"Copying {len(missing)} missing snapshot(s)")
+                    self.r(name, "copy", "--from-repo", self.config.repo("local"), *missing)
+                else:
+                    say(f"{name}: selected snapshots already present.", kind="info")
+                self.progress.step(name, "Confirming selected snapshots are present")
+                after = {s.run: s for s in self.snapshots(name)}
+                if any(s.run not in after or after[s.run].signature() != s.signature() for s in selected):
+                    raise Error(f"{name}: could not verify every selected snapshot")
+                self.progress.step(name, "Checking repository integrity")
+                self.check(name)
+                self.progress.step(name, "Applying configured retention" if self.config.retention else "Retention disabled")
+                self.retain(name, latest_run)
+                self.progress.set(name, "Complete", "Selected snapshots confirmed; check passed")
+                say(f"{name}: SUCCESS", kind="success")
+            except (Error, OSError) as exc:
+                errors.append(name)
+                self.progress.finish_active("Failed")
+                say(f"{name}: FAILED: {exc}. No further deletion attempted on this provider.", kind="error")
+        if errors:
+            raise Error("Cloud operation incomplete: " + ", ".join(errors) +
+                        ". Local snapshots preserved; run cloud-backup sync to retry.")
+        self.progress.step("local", "Applying configured retention" if self.config.retention else "Retention disabled")
+        self.retain("local", latest_run)
+        self.progress.set("local", "Complete", "Repository check passed")
+        say("All providers verified successfully.", kind="success", gap=True)
+
+    def status(self, names):
+        errors = []
+        rows = []
+        for name in names:
+            try:
+                say(f"=== {PROVIDER_LABELS[name]} ===", kind="section", gap=True)
+                all_snaps = self.snapshots(name)
+                ordered = sorted(all_snaps, key=lambda x: x.time, reverse=True)
+                good = approved(all_snaps)
+                pending = len(all_snaps) - len(good)
+                if sys.stdout.isatty():
+                    if ordered:
+                        TERMINAL.table(("Snapshot ID", "Created (offset)", "State"), [
+                            (snap.id[:12], format_stamp(snap.time),
+                             "Approved" if snap.status == MANAGED else "Pending / not uploaded")
+                            for snap in ordered
+                        ], status_column=2, status_kinds={
+                            "Approved": "success", "Pending / not uploaded": "warning"
+                        })
+                    else:
+                        TERMINAL.write("No snapshots found.", kind="info")
+                    for snap in ordered:
+                        log_message(f"{snap.id[:12]}  {snap.time.isoformat()}  "
+                                    f"{'OK' if snap.status == MANAGED else 'PENDING (not uploaded)'}")
+                else:
+                    # Retain the original ISO timestamp output when piping the command.
+                    for snap in ordered:
+                        say(f"{snap.id[:12]}  {snap.time.isoformat()}  "
+                            f"{'OK' if snap.status == MANAGED else 'PENDING (not uploaded)'}")
+                say(f"{len(good)} successful snapshot(s); {pending} pending.", kind="info")
+                rows.append((PROVIDER_LABELS[name], str(len(good)), str(pending),
+                             format_stamp(good[-1].time) if good else "-", "Listed"))
+            except (Error, OSError) as exc:
+                errors.append(name)
+                say(f"{name}: FAILED: {exc}", kind="error")
+                rows.append((PROVIDER_LABELS[name], "-", "-", "-", "Unavailable"))
+        say("Repository status dashboard", kind="section", gap=True)
+        TERMINAL.table(("Repository", "Approved", "Pending", "Latest approved (offset)", "Result"), rows,
+                       status_column=4, status_kinds={"Listed": "success", "Unavailable": "error"})
+        say(f"Retention: latest {KEEP} approved snapshots after successful sync."
+            if self.config.retention else "Retention: disabled.", kind="info")
+        say("Status lists snapshots only. Run verify to check repository integrity.", kind="info")
+        if errors:
+            raise Error("Status incomplete: " + ", ".join(errors))
+
+    def restore(self, name, snapshot, target):
+        # Read-only recovery works even if the original repository identity file was lost.
+        snaps = approved(self.snapshots(name))
+        if not snaps:
+            raise Error("No approved snapshots available")
+        if snapshot == "latest":
+            chosen = snaps[-1]
+        else:
+            if not re.fullmatch(r"[a-f0-9]{8,64}", snapshot):
+                raise Error("Snapshot must be latest or an 8–64 digit hexadecimal ID")
+            matches = [s for s in snaps if s.id.startswith(snapshot)]
+            if len(matches) != 1:
+                raise Error("Snapshot ID missing or ambiguous")
+            chosen = matches[0]
+        check_restore_overlap(self.config, target)
+        if target.exists() or target.is_symlink():
+            raise Error("Restore target must be a new directory")
+        target.mkdir(mode=0o700, parents=False, exist_ok=False)
+        self.r(name, "restore", chosen.id, "--target", str(target), "--verify")
+        say(f"Verified restore completed: {target}", kind="success")
+
+    def verify(self, names, full):
+        failures = []
+        for name in names:
+            say(f"=== {name} ===", kind="section", gap=True)
+            try:
+                self.check(name, full)
+                say(f"{PROVIDER_LABELS[name]}: {'Full data' if full else 'Standard repository'} check passed.",
+                    kind="success")
+            except (Error, OSError) as exc:
+                failures.append(name)
+                say(f"FAILED: {exc}", kind="error")
+        if failures:
+            raise Error("Verification incomplete: " + ", ".join(failures))
+
+
+def hidden_input(prompt):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(prompt)
+    except getpass.GetPassWarning as exc:
+        raise Error("Hidden password entry is unavailable; refusing to read a visible password") from exc
+
+
+def password(confirm=False):
+    if not sys.stdin.isatty():
+        raise Error("An interactive terminal is required to enter the repository password")
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        raise Error("Could not disable core dumps before reading the password") from exc
+    value = hidden_input("Restic repository password: ")
+    validate_password_value(value)
+    if confirm:
+        if len(value) < 20:
+            raise Error("Use a strong randomly generated password of at least 20 characters")
+        if hidden_input("Confirm password: ") != value:
+            raise Error("Passwords do not match")
+    return value
+
+
+def bounded_log_lines(value):
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected a line count from 1 to 500") from exc
+    if not 1 <= count <= 500:
+        raise argparse.ArgumentTypeError("Expected a line count from 1 to 500")
+    return count
+
+
+def view_operation_log(path, lines=50):
+    """Read the private log directly, without a shell, pager, or secret-file access."""
+    check_private(path.parent, directory=True)
+    log = path.parent / "operation.log"
+    try:
+        fd = open_private_file(log, os.O_RDONLY)
+    except FileNotFoundError:
+        TERMINAL.write("No operation log exists yet.", kind="info")
+        return
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+        recent = deque(stream, maxlen=lines)
+    TERMINAL.write(f"Operation log — last {len(recent)} line(s)", kind="section", gap=True)
+    for line in recent:
+        TERMINAL.write(line.rstrip("\r\n"))
+    TERMINAL.write("Log is read-only in this viewer. It may contain local paths and snapshot metadata.", kind="info")
+
+
+def system_diagnostics(path):
+    """Inspect local setup only; never authenticate, contact a provider, or write files."""
+    rows = []
+    def add(check, result, detail):
+        rows.append((check, result, detail))
+
+    add("Python", "PASS", sys.version.split()[0])
+    for dep in ("restic", "rclone"):
+        location = shutil.which(dep)
+        add(dep, "PASS" if location else "FAIL",
+            location or f"Not found in PATH; install {dep}")
+
+    fd = None
+    try:
+        fd = os.memfd_create("cloud-backup-diagnostic", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        seal_password_fd(fd)
+        if os.get_inheritable(fd) or not Path(f"/proc/{os.getpid()}/fd/{fd}").is_file():
+            raise Error("Anonymous descriptor or /proc reference is unavailable")
+        add("Password handoff", "PASS", "Anonymous Linux descriptor and /proc available")
+    except (AttributeError, OSError, Error) as exc:
+        add("Password handoff", "FAIL", str(exc))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    config = None
+    state = None
+    # Do not open any file under an unsafe configuration directory.
+    try:
+        check_private(path.parent, directory=True)
+        add("Configuration directory", "PASS", str(path.parent))
+    except FileNotFoundError:
+        add("Configuration directory", "WARN", "Not created yet; run setup")
+    except (Error, OSError) as exc:
+        add("Configuration directory", "FAIL", str(exc))
+    else:
+        try:
+            config = Config.load(path)
+            add("Configuration", "PASS", "Private file and valid schema")
+        except (Error, OSError, ValueError, RuntimeError) as exc:
+            if not path.exists() and not path.is_symlink():
+                add("Configuration", "WARN", "Missing config.json; run setup")
+            else:
+                add("Configuration", "FAIL", str(exc))
+
+        for filename in ("operation.lock", "operation.log"):
+            checked = path.parent / filename
+            try:
+                check_private(checked)
+                add(filename, "PASS", "Private regular file")
+            except FileNotFoundError:
+                add(filename, "INFO", "Not created yet")
+            except (Error, OSError) as exc:
+                add(filename, "FAIL", str(exc))
+
+    if config is not None:
+        for i, source in enumerate(config.sources, 1):
+            add(f"Source {i}", "PASS" if source.is_dir() else "FAIL",
+                str(source) if source.is_dir() else f"Missing directory: {source}")
+        try:
+            state = read_identities(config)
+            mismatched = [name for name, entry in state.items() if entry["location"] != config.repo(name)]
+            if mismatched:
+                add("Repository identities", "FAIL", "Configured locations differ from saved identities: " +
+                    ", ".join(mismatched))
+            elif len(state) != len(REPOS):
+                add("Repository identities", "WARN", f"{len(state)}/{len(REPOS)} configured identities; "
+                    "do not initialize existing backups")
+            else:
+                add("Repository identities", "PASS", "4/4 stored locations match (live IDs not checked)")
+        except (Error, OSError, ValueError) as exc:
+            add("Repository identities", "FAIL", str(exc))
+
+        try:
+            check_private(config.local, directory=True)
+            add("Local repository", "PASS", f"Private directory: {config.local}")
+            free_gib = shutil.disk_usage(config.local).free / (1024 ** 3)
+            add("Local free space", "INFO", f"{free_gib:.1f} GiB free on repository filesystem")
+        except FileNotFoundError:
+            add("Local repository", "FAIL" if state and "local" in state else "WARN",
+                f"Directory not found: {config.local}")
+        except (Error, OSError) as exc:
+            add("Local repository", "FAIL", str(exc))
+        add("Retention", "INFO", f"Latest {KEEP} approved snapshots" if config.retention else "Disabled")
+    else:
+        add("Repository checks", "INFO", "Skipped: valid configuration required")
+
+    try:
+        credentials = rclone_config_path()
+        # Only metadata is inspected here, never credential-file contents.
+        check_private(credentials)
+        add("rclone config privacy", "PASS", f"Private file: {credentials}")
+    except FileNotFoundError:
+        add("rclone config privacy", "WARN", "Config file not found; env-based remotes are not inspected")
+    except (Error, OSError, ValueError, RuntimeError) as exc:
+        add("rclone config privacy", "WARN", f"{exc}; review permissions without copying credentials into logs")
+
+    cache = cache_root() / "restic"
+    try:
+        check_private(cache, directory=True)
+        add("Restic cache", "PASS", f"Private directory: {cache}")
+    except FileNotFoundError:
+        add("Restic cache", "INFO", "Not created yet")
+    except (Error, OSError) as exc:
+        add("Restic cache", "FAIL", str(exc))
+
+    inherited = sorted(name for name in os.environ if name.startswith("RESTIC_") or name in UNSAFE_TRACE_ENV)
+    if inherited:
+        add("Environment overrides", "WARN", "Ignored by the subprocess runner: " + ", ".join(inherited))
+    else:
+        add("Environment overrides", "PASS", "No inherited Restic or blocked trace settings")
+    add("Cloud connectivity", "INFO", "Not tested; status and verify require authentication")
+    TERMINAL.write("Offline system diagnostics", kind="section", gap=True)
+    TERMINAL.table(("Check", "Result", "Details"), rows, status_column=1, status_kinds={
+        "PASS": "success", "WARN": "warning", "FAIL": "error", "INFO": "info"
+    })
+    failures = sum(result == "FAIL" for _, result, _ in rows)
+    warnings_count = sum(result == "WARN" for _, result, _ in rows)
+    TERMINAL.write(f"Findings: {failures} failed, {warnings_count} warning(s). No files modified, no cloud requests.",
+                   kind="error" if failures else "warning" if warnings_count else "success")
+    if failures:
+        raise Error("Diagnostics found failures; review the listed checks before backup")
+
+
+def retention_wizard(path):
+    require_interactive("Retention settings")
+    check_private(path.parent, directory=True)
+    # Do not hold the operation lock while reading questions; re-read under it before saving.
+    original = read_json(path)
+    config = Config.from_raw(path, original)
+    mode = "enabled" if config.retention else "disabled"
+    TERMINAL.write(f"Retention is currently {mode}. Enabled policy keeps the latest {KEEP} approved snapshots.",
+                   kind="info")
+    choice = choose("Retention policy", ("Enable retention", "Disable retention"))
+    if choice is None:
+        return
+    enabled = choice == 0
+    if enabled == config.retention:
+        TERMINAL.write("Retention setting is already selected. No changes made.", kind="info")
+        return
+    if enabled:
+        TERMINAL.write("Enable only after successfully restoring and inspecting your files. "
+                       "Future successful backups/sync may expire older approved snapshots.", kind="warning")
+        if not confirm("Have you completed and checked a successful recovery?"):
+            TERMINAL.write("Retention unchanged.", kind="info")
+            return
+    if not confirm(f"{'Enable' if enabled else 'Disable'} retention in config.json? This will not run backup or delete snapshots now."):
+        TERMINAL.write("Retention unchanged.", kind="info")
+        return
+    with exclusive_lock(path.parent):
+        if read_json(path) != original:
+            raise Error("Configuration changed during review; retention not modified")
+        updated = {**original, "retention_enabled": enabled}
+        Config.from_raw(path, updated)
+        atomic_json(path, updated)
+    TERMINAL.write(f"Retention {'enabled' if enabled else 'disabled'}. No snapshots changed.", kind="success")
+
+
+def cli_parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--no-color", action="store_true", help="disable cloud-backup terminal colors (also respects NO_COLOR)")
+    p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    p.add_argument("--dry-run", action="store_true", help="validate config and show plan without network, password, or writes")
+    subs = p.add_subparsers(dest="action")
+    subs.add_parser("menu", help="open the interactive terminal menu")
+    subs.add_parser("setup", help="guided creation of a validated private configuration")
+    subs.add_parser("config", help="view the current configuration without modification")
+    subs.add_parser("restore-wizard", help="interactively select and restore an approved snapshot")
+    subs.add_parser("doctor", aliases=["diagnostics"], help="offline dependency, configuration and permission diagnostics")
+    logs = subs.add_parser("logs", help="show recent entries from the private operation log")
+    logs.add_argument("--lines", type=bounded_log_lines, default=50, help="number of recent lines (1–500)")
+    subs.add_parser("retention", help="review or explicitly change configured snapshot retention")
+    subs.add_parser("init-config", help="write a private example configuration")
+    subs.add_parser("init", help="initialize four new independent repositories")
+    subs.add_parser("backup", help="create a new local snapshot and replicate it (default)")
+    subs.add_parser("sync", help="retry replication of existing successful snapshots without creating another")
+    for action in ("status", "verify"):
+        sp = subs.add_parser(action, help={
+            "status": "list repository snapshots",
+            "verify": "check repository integrity",
+        }[action])
+        sp.add_argument("--from", dest="provider", choices=("all", *REPOS), default="all")
+        if action == "verify":
+            sp.add_argument("--full", action="store_true", help="read, decrypt, and authenticate every repository data pack")
+    restore = subs.add_parser("restore", help="restore an approved snapshot into a new directory")
+    restore.add_argument("--from", dest="provider", choices=REPOS, required=True)
+    restore.add_argument("--snapshot", default="latest")
+    restore.add_argument("--target", type=Path, required=True)
+    return p
+
+
+def execute_action(args):
+    """Shared command dispatcher; menu and direct CLI use the same backup engine."""
+    action = args.action or "backup"
+    path = args.config.expanduser().absolute()
+    TERMINAL.banner(f"{action} (dry run)" if args.dry_run else action)
+    if action in ("doctor", "diagnostics"):
+        system_diagnostics(path)
+        return
+    if action == "logs":
+        view_operation_log(path, args.lines)
+        return
+    if action == "retention":
+        retention_wizard(path)
+        return
+    if action == "setup":
+        setup_wizard(path)
+        return
+    if action == "config":
+        check_private(path.parent, directory=True)
+        show_configuration(Config.load(path))
+        return
+    if action == "restore-wizard":
+        require_interactive("Restore wizard")
+        provider = choose_provider(include_all=False)
+        if provider is None:
+            TERMINAL.write("Cancelled. No restore attempted.", kind="info")
+            return
+    if action == "init-config":
+        private_dir(path.parent)
+        if path.exists() or path.is_symlink():
+            raise Error(f"Configuration already exists: {path}")
+        atomic_create_json(path, sample_config())
+        say(f"Edit your configuration: {path}", kind="success")
+        return
+    check_private(path.parent, directory=True)
+    config = Config.load(path)
+    if action == "backup":
+        config.validate_sources()
+    if args.dry_run:
+        say("DRY RUN — no changes, network access or password prompt.", kind="info")
+        for source in config.sources:
+            say(f"  Source: {source}")
+        for name in REPOS:
+            say(f"  {name}: {config.repo(name)}")
+        say(f"  Retention: {'latest 20 approved snapshots' if config.retention else 'disabled'}")
+        say("  Plan: " + ("local snapshot, " if action == "backup" else "") +
+            "check local, copy missing snapshots, check each cloud, conditionally expire old snapshots.")
+        return
+    for dep in ("restic", "rclone"):
+        if not shutil.which(dep):
+            raise Error(f"Missing dependency: {dep}")
+    with exclusive_lock(path.parent), audit_log(path.parent), contextlib.ExitStack() as operation:
+        say(f"Starting {action}", kind="step")
+        runner = operation.enter_context(Runner(password(confirm=action == "init")))
+        tool = Backup(config, runner)
+        if action == "init":
+            tool.init()
+        elif action in ("backup", "sync"):
+            try:
+                if action == "backup":
+                    run = tool.make_snapshot()
+                    tool.sync(new_run=run)
+                else:
+                    tool.sync()
+            except KeyboardInterrupt:
+                tool.progress.finish_active("Interrupted")
+                raise
+            except (Error, OSError, ValueError):
+                tool.progress.finish_active("Failed")
+                raise
+            finally:
+                tool.progress.summary()
+        elif action == "status":
+            tool.status(REPOS if args.provider == "all" else (args.provider,))
+        elif action == "verify":
+            tool.verify(REPOS if args.provider == "all" else (args.provider,), args.full)
+        elif action == "restore-wizard":
+            restore_wizard(tool, provider)
+        elif action == "restore":
+            # Resolve parent only: preserve final-component symlink/existence checks.
+            raw = args.target.expanduser().absolute()
+            if raw.is_symlink() or raw.exists():
+                raise Error("Restore target must be a new directory")
+            tool.restore(args.provider, args.snapshot, raw.parent.resolve() / raw.name)
+
+
+PROVIDER_LABELS = {
+    "all": "All repositories",
+    "local": "Local repository",
+    "dropbox": "Dropbox",
+    "onedrive": "OneDrive",
+    "gdrive": "Google Drive",
+}
+
+
+def show_choices(labels, start=1):
+    for index, label in enumerate(labels, start):
+        number = TERMINAL.style(f"{index:>2}", "info", sys.stdout)
+        print(f"  {number}  {label}")
+
+
+def read_choice(count):
+    """Zero always returns without selecting an operation; Enter is never a default."""
+    choices = {str(index): index for index in range(count + 1)}
+    while True:
+        value = input(f"Select an option [0-{count}]: ").strip()
+        if value in choices:
+            return choices[value]
+        TERMINAL.write("Enter one of the displayed option numbers.", kind="warning")
+
+
+def choose(title, labels):
+    TERMINAL.write(title, kind="section", gap=True)
+    show_choices(labels)
+    show_choices(("Back",), start=0)
+    index = read_choice(len(labels))
+    return index - 1 if index else None
+
+
+def choose_provider(include_all=True):
+    providers = ("all", *REPOS) if include_all else REPOS
+    index = choose("Select repository", [PROVIDER_LABELS[name] for name in providers])
+    return providers[index] if index is not None else None
+
+
+def confirm(message):
+    # No operation can be confirmed by empty or invalid input.
+    while True:
+        value = input(f"{message} [y/N]: ").strip().lower()
+        if value in ("y", "yes"):
+            return True
+        if value in ("", "n", "no", "0", ":cancel"):
+            return False
+        TERMINAL.write("Enter y to confirm or n to cancel.", kind="warning")
+
+
+def require_interactive(label):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Error(f"{label} requires an interactive terminal")
+
+
+class WizardCancelled(Exception):
+    """Internal signal for a deliberate, non-error wizard cancellation."""
+
+
+def wizard_input(prompt):
+    value = input(prompt)
+    if value == ":cancel":
+        raise WizardCancelled()
+    return value
+
+
+def path_input(prompt, default=None, *, existing_dir=False):
+    while True:
+        value = wizard_input(prompt)
+        if not value and default is not None:
+            value = default
+        try:
+            resolved = absolute_path(value)
+            if existing_dir and not resolved.is_dir():
+                raise Error(f"Directory does not exist: {resolved}")
+        except (Error, OSError, ValueError, RuntimeError) as exc:
+            TERMINAL.write(str(exc), kind="warning")
+            continue
+        return value
+
+
+def show_configuration(config):
+    """Display validated settings only; never read or print credential files."""
+    TERMINAL.write("Configuration", kind="section", gap=True)
+    TERMINAL.write(f"File: {config.path}")
+    TERMINAL.write("Source directories:")
+    for source in config.sources:
+        TERMINAL.write(f"  {source}")
+    TERMINAL.write("Repositories:")
+    TERMINAL.write(f"  Local:        {config.local}")
+    for name in CLOUDS:
+        TERMINAL.write(f"  {PROVIDER_LABELS[name] + ':':<14}{config.remotes[name]}")
+    TERMINAL.write("Exclude patterns:")
+    if config.excludes:
+        for pattern in config.excludes:
+            TERMINAL.write(f"  {pattern}")
+    else:
+        TERMINAL.write("  (none)")
+    TERMINAL.write(f"Retention: {'latest ' + str(KEEP) + ' approved snapshots' if config.retention else 'disabled'}",
+                   kind="info")
+
+
+def collect_setup(path):
+    """Collect configuration fields without creating files or using the network."""
+    raw = sample_config()
+    raw["sources"] = []
+    raw["exclude_patterns"] = []
+    raw["retention_enabled"] = False
+    TERMINAL.write("1. Source directories", kind="section", gap=True)
+    TERMINAL.write("Enter one existing absolute directory or ~/path per line. Blank finishes the list.")
+    while True:
+        value = wizard_input(f"Source {len(raw['sources']) + 1}: ")
+        if not value:
+            if raw["sources"]:
+                break
+            TERMINAL.write("Select at least one source directory.", kind="warning")
+            continue
+        try:
+            source = absolute_path(value)
+            if not source.is_dir():
+                raise Error(f"Directory does not exist: {source}")
+            if any(overlaps(source, absolute_path(s)) for s in raw["sources"]):
+                raise Error("Duplicate or nested source directory")
+        except (Error, OSError, ValueError, RuntimeError) as exc:
+            TERMINAL.write(str(exc), kind="warning")
+            continue
+        raw["sources"].append(value)
+
+    TERMINAL.write("2. Local encrypted repository", kind="section", gap=True)
+    raw["local_repository"] = path_input(
+        f"Local repository [{raw['local_repository']}]: ", raw["local_repository"])
+
+    TERMINAL.write("3. Cloud repository locations", kind="section", gap=True)
+    TERMINAL.write("Use existing named rclone remotes and dedicated nested paths.")
+    TERMINAL.write("To see configured remote names, run rclone listremotes separately.")
+    for name in CLOUDS:
+        while True:
+            default = raw["remotes"][name]
+            value = wizard_input(f"{PROVIDER_LABELS[name]} [{default}]: ") or default
+            if "\0" in value or not re.fullmatch(r"[A-Za-z0-9_-]+:[^:\r\n\\]+", value):
+                TERMINAL.write("Use a named rclone remote and relative directory, such as remote:EncryptedBackups/pc.",
+                               kind="warning")
+                continue
+            remote_name, remote_path = value.split(":", 1)
+            pieces = remote_path.split("/")
+            if len(pieces) < 2 or any(q in ("", ".", "..") or q != q.strip() for q in pieces):
+                TERMINAL.write("Choose a dedicated nested directory, not a remote root.", kind="warning")
+                continue
+            if any(raw["remotes"][prev].split(":", 1)[0].casefold() == remote_name.casefold()
+                   for prev in CLOUDS[:CLOUDS.index(name)]):
+                TERMINAL.write("Each cloud provider must use a different named remote.", kind="warning")
+                continue
+            raw["remotes"][name] = value
+            break
+
+    TERMINAL.write("4. Exclude patterns (optional)", kind="section", gap=True)
+    TERMINAL.write("Enter a Restic exclude pattern per line. Blank finishes; no default exclusions.")
+    while True:
+        pattern = wizard_input("Exclude: ")
+        if not pattern:
+            break
+        if "\0" in pattern or "\n" in pattern:
+            TERMINAL.write("Invalid exclude pattern.", kind="warning")
+            continue
+        raw["exclude_patterns"].append(pattern)
+    config = Config.from_raw(path, raw)
+    config.validate_sources()
+    return raw, config
+
+
+def setup_wizard(path):
+    require_interactive("Setup wizard")
+    # Viewing an existing configuration is read-only; never propose replacing it.
+    if path.exists() or path.is_symlink():
+        check_private(path.parent, directory=True)
+        show_configuration(Config.load(path))
+        TERMINAL.write("Existing configuration found. No changes made.", kind="info")
+        return
+    state_path = path.parent / "repositories.json"
+    if state_path.exists() or state_path.is_symlink():
+        raise Error("Repository identities already exist. Recover the original matching config.json instead of creating a new configuration.")
+
+    TERMINAL.write("Guided setup — new configuration only", kind="section", gap=True)
+    TERMINAL.write("Enter :cancel at any prompt to exit without saving. No network access or password is needed.")
+    TERMINAL.write("New repository initialization is a separate step. Existing cloud backups must not be reinitialized.",
+                   kind="warning")
+    try:
+        while True:
+            try:
+                raw, config = collect_setup(path)
+            except (Error, OSError, ValueError, RuntimeError) as exc:
+                TERMINAL.write(f"Configuration validation failed: {exc}", kind="warning")
+                if confirm("Restart the setup questions?"):
+                    continue
+                raise WizardCancelled()
+            TERMINAL.write("5. Review configuration", kind="section", gap=True)
+            show_configuration(config)
+            TERMINAL.write("Retention is disabled until you have verified a recovery.", kind="info")
+            if not confirm("Save this new private configuration?"):
+                raise WizardCancelled()
+            # All filesystem changes occur only after validation and confirmation.
+            private_dir(path.parent)
+            with exclusive_lock(path.parent):
+                if path.exists() or path.is_symlink():
+                    raise Error(f"Configuration already exists: {path}; not overwritten")
+                if state_path.exists() or state_path.is_symlink():
+                    raise Error("Repository identities already exist; configuration not created")
+                # Revalidate in case a path changed while the user was reviewing.
+                Config.from_raw(path, raw).validate_sources()
+                atomic_create_json(path, raw)
+            TERMINAL.write(f"Saved private configuration: {path}", kind="success")
+            TERMINAL.write("No repository was initialized and no backup was performed.", kind="info")
+            TERMINAL.write("For entirely new, empty repositories, run init or choose the initialization option.")
+            TERMINAL.write("For existing backups, retain the original matching configuration and repository identities. Do not reinitialize.")
+            return
+    except WizardCancelled:
+        TERMINAL.write("Setup cancelled. Configuration not saved.", kind="info")
+    except EOFError:
+        TERMINAL.write("Input closed. Configuration not saved.", kind="info")
+
+
+def check_restore_overlap(config, target):
+    protected = [*config.sources, config.local, config.path.parent.resolve(),
+                 cache_root().resolve(), rclone_config_path().parent]
+    if any(overlaps(target, path) for path in protected):
+        raise Error("Restore target must not overlap a source, repository, configuration, credential directory, or cache")
+
+
+def validate_wizard_target(config, value):
+    """Preview the existing restore safeguards; the engine repeats the checks."""
+    if "\0" in value or "\n" in value:
+        raise Error("Invalid restore directory")
+    raw = Path(value).expanduser().absolute()
+    if raw.is_symlink() or raw.exists():
+        raise Error("Restore target must be a new directory")
+    target = raw.parent.resolve() / raw.name
+    check_restore_overlap(config, target)
+    if target.exists() or target.is_symlink():
+        raise Error("Restore target must be a new directory")
+    if not target.parent.is_dir():
+        raise Error("Restore target parent directory must already exist")
+    return target
+
+
+def restore_wizard(tool, provider):
+    """Use the already authenticated Backup object; never cache a password across operations."""
+    TERMINAL.write(f"Approved snapshots — {PROVIDER_LABELS[provider]}", kind="section", gap=True)
+    snaps = list(reversed(approved(tool.snapshots(provider))))
+    if not snaps:
+        raise Error("No approved snapshots available")
+    TERMINAL.table(("#", "Snapshot ID", "Created (offset)", "Selection"), [
+        (str(i + 1), snap.id[:12], format_stamp(snap.time), "Latest" if i == 0 else "")
+        for i, snap in enumerate(snaps)
+    ])
+    show_choices(("Back / cancel",), start=0)
+    index = read_choice(len(snaps))
+    if index == 0:
+        say("Restore cancelled. No files restored.", kind="info")
+        return
+    chosen = snaps[index - 1]
+    while True:
+        value = input("New restore directory (absolute or relative path; empty to cancel): ")
+        if not value.strip():
+            say("Restore cancelled. No files restored.", kind="info")
+            return
+        try:
+            target = validate_wizard_target(tool.config, value)
+        except (Error, OSError, ValueError, RuntimeError) as exc:
+            TERMINAL.write(str(exc), kind="warning")
+            continue
+        break
+    TERMINAL.write("Review restore", kind="section", gap=True)
+    TERMINAL.write(f"Repository: {PROVIDER_LABELS[provider]}")
+    TERMINAL.write(f"Snapshot:   {chosen.id[:12]} ({format_stamp(chosen.time)})")
+    TERMINAL.write(f"Target:     {target}")
+    TERMINAL.write("Restored files will be unencrypted. Only a new directory can be used.",
+                   kind="warning")
+    if not confirm("Restore and verify this exact snapshot into the new directory?"):
+        say("Restore cancelled. No files restored.", kind="info")
+        return
+    # Re-list and validate the exact full snapshot ID in the existing engine.
+    # It also repeats target checks before creating the new directory.
+    confirmed_target = validate_wizard_target(tool.config, value)
+    if confirmed_target != target:
+        raise Error("Restore destination changed after review; no restore attempted")
+    try:
+        tool.restore(provider, chosen.id, confirmed_target)
+    except (Error, OSError, ValueError, KeyboardInterrupt):
+        TERMINAL.write("If the target was created, partial plaintext files may remain. No automatic cleanup was attempted.",
+                       kind="warning")
+        raise
+
+
+def menu_command(choice):
+    """Collect non-secret parameters and return a validated CLI argument list."""
+    if choice == 1:
+        if confirm("Create and replicate a new snapshot (configured retention may expire old snapshots)?"):
+            return ["backup"]
+    elif choice == 2:
+        if confirm("Sync existing snapshots and apply configured retention?"):
+            return ["sync"]
+    elif choice == 3:
+        provider = choose_provider()
+        if provider is not None:
+            return ["status", "--from", provider]
+    elif choice == 4:
+        provider = choose_provider()
+        if provider is None:
+            return None
+        mode = choose("Verification mode", ("Standard repository check", "Full data verification"))
+        if mode is None:
+            return None
+        command = ["verify", "--from", provider]
+        if mode == 1:
+            if not confirm("Full verification reads all repository data and may take a long time. Continue?"):
+                return None
+            command.append("--full")
+        return command
+    elif choice == 5:
+        return ["restore-wizard"]
+    elif choice == 6:
+        mode = choose("Setup and initialization", (
+            "Guided setup (new configuration)",
+            "Initialize or check encrypted repositories",
+            "View current configuration",
+            "Create example configuration (manual editing)",
+            "Manage retention policy",
+        ))
+        if mode == 0:
+            return ["setup"]
+        if mode == 1:
+            if confirm("Initialize/check the four dedicated encrypted repositories? Only initialize new, empty destinations."):
+                return ["init"]
+        elif mode == 2:
+            return ["config"]
+        elif mode == 3:
+            if confirm("Create a private example configuration? Existing configuration will not be overwritten."):
+                return ["init-config"]
+        elif mode == 4:
+            return ["retention"]
+    elif choice == 7:
+        mode = choose("Preview operation (dry run)", ("Backup", "Sync"))
+        if mode is not None:
+            return ["--dry-run", ("backup", "sync")[mode]]
+    elif choice == 8:
+        return ["doctor"]
+    elif choice == 9:
+        return ["logs"]
+    return None
+
+
+def interactive_menu(parser, args):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Error("The menu requires an interactive terminal; use a direct CLI command instead")
+
+    # Only non-secret CLI settings are reused. Each real operation independently
+    # validates configuration, obtains the lock, and prompts for its password.
+    shared = [f"--config={args.config}"]
+    if args.no_color:
+        shared.append("--no-color")
+
+    try:
+        while True:
+            TERMINAL.banner("interactive menu")
+            TERMINAL.write("BACKUP OPERATIONS", kind="section", gap=True)
+            show_choices((
+                "Create backup",
+                "Sync existing snapshots",
+                "View snapshots",
+                "Verify repositories",
+                "Restore snapshot",
+            ))
+            TERMINAL.write("SETUP AND PLANNING", kind="section", gap=True)
+            show_choices(("Setup and initialization", "Preview operation (dry run)"), start=6)
+            TERMINAL.write("DIAGNOSTICS", kind="section", gap=True)
+            show_choices(("System diagnostics", "View operation log"), start=8)
+            print()
+            show_choices(("Exit",), start=0)
+            print()
+
+            choice = read_choice(9)
+            if choice == 0:
+                TERMINAL.write("Goodbye.", kind="info")
+                return
+            command = menu_command(choice)
+            if command is None:
+                TERMINAL.write("Cancelled. No operation started.", kind="info")
+                continue
+
+            # Parse the same arguments the direct CLI would receive, with no shell.
+            operation_args = parser.parse_args([*shared, *command])
+            try:
+                execute_action(operation_args)
+            except (Error, OSError, ValueError) as exc:
+                TERMINAL.write(f"ERROR: {exc}", kind="error", stream=sys.stderr)
+                TERMINAL.write("Operation failed. Review the error before retrying.", kind="warning")
+
+            # Preserve the operation's output on screen for inspection.
+            input("\nPress Enter to return to the menu...")
+
+    except EOFError:
+        TERMINAL.write("Input closed. Exiting menu.", kind="info")
+
+
+def main():
+    os.umask(0o077)
+    parser = cli_parser()
+    args = parser.parse_args()
+    TERMINAL.no_color = args.no_color
+    action = args.action or "backup"
+    if args.dry_run and action not in ("backup", "sync"):
+        parser.error("--dry-run is supported for backup and sync")
+    if action == "menu":
+        interactive_menu(parser, args)
+    else:
+        execute_action(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Error, OSError, ValueError) as exc:
+        TERMINAL.write(f"ERROR: {exc}", kind="error", stream=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        TERMINAL.write("Interrupted. No further operations attempted.", kind="warning", gap=True, stream=sys.stderr)
+        sys.exit(130)
+    except EOFError:
+        TERMINAL.write("Input closed. No further operations attempted.", kind="warning", stream=sys.stderr)
+        sys.exit(1)
