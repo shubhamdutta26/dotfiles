@@ -11,23 +11,6 @@ Linux, Python 3.11 or newer, Restic, rclone and GNU Stow.
 
 Configure the cloud accounts with `rclone config`. Use `rclone listremotes` to see their names.
 
-## Upgrade from the old script
-
-The new package belongs in `~/dotfiles/cloud-backup/`. Extract the supplied archive directly into the dotfiles folder, not into the old `bin` package.
-
-```bash
-cd ~/dotfiles &&
-test ! -e cloud-backup && test ! -L cloud-backup &&
-tar -xzf ~/Downloads/cloud-backup-1.1.0-stow.tar.gz &&
-python3 cloud-backup/migrate.py
-```
-
-If the folder already exists, stop rather than extracting over it. The migration helper tests temporary local Restic repositories and Stow, checks your existing configuration and all four repositories, and asks for confirmation. **Only after everything passes** does it move the old `bin/.local/bin/cloud-backup` outside dotfiles and stow the new package. A failed migration attempts rollback.
-
-The retirement location is printed at the end. Keep it until you've tested the replacement. No configuration or repository needs to be recreated.
-
-To roll back after a successful migration, unstow `cloud-backup`, move the printed retired executable back to `bin/.local/bin/cloud-backup`, and restow `bin`.
-
 ## Install on a new PC
 
 If the package is already in your dotfiles repository:
@@ -41,6 +24,52 @@ cloud-backup menu
 For a completely new backup setup, configure rclone first, then run `cloud-backup setup` and review `cloud-backup config`. Run `cloud-backup init` **only for new, empty repositories**. Create your first backup, restore it to a new folder, inspect the recovered files, and then enable retention using `cloud-backup retention`.
 
 For an existing backup setup, see **Recovery on another PC** below; do not initialize existing repositories.
+
+## Add or remove backup folders
+
+The folders to back up are stored in your private configuration file, not in the script. This makes it possible to use the same stowed script on different PCs with different folder selections.
+
+1. View your current folders with `cloud-backup config`.
+2. Open the configuration:
+
+   ```bash
+   nvim ~/.config/cloud-backup/config.json
+   ```
+
+   Find the `"sources"` list. For example, your current configuration might contain:
+
+   ```json
+   "sources": [
+     "~/Documents/01_Personal/01_Personal-notes",
+     "~/Documents/03_Documents"
+   ],
+   ```
+
+   To add `~/Pictures` and remove `~/Documents/03_Documents`, change only that list to:
+
+   ```json
+   "sources": [
+     "~/Documents/01_Personal/01_Personal-notes",
+     "~/Pictures"
+   ],
+   ```
+
+   You can add or remove any number of folders this way, but keep at least one. Use existing directories, avoid duplicates and folders inside other listed folders, and keep each path in double quotes. Separate paths with commas; do not put a comma after the last path inside the brackets. Leave the rest of the configuration unchanged.
+3. Save and close the editor (in Neovim, press Esc, type `:wq` and press Enter). Check the new selection:
+
+   ```bash
+   cloud-backup --dry-run
+   ```
+
+4. If the preview is correct, create a new backup:
+
+   ```bash
+   cloud-backup backup
+   ```
+
+**Adding a folder** includes it in the next backup. **Removing a folder** excludes it from future snapshots; it does not delete your original files or immediately erase older snapshots. Older backups may eventually expire under your retention policy.
+
+`cloud-backup sync` only copies existing snapshots. It does not create a new backup of the changed folder selection. No script changes or repository reinitialization are needed.
 
 ## Everyday commands
 
