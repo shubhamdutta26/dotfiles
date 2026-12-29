@@ -22,7 +22,7 @@
     "vim_load_vimrc": true,
     "editor_keybindings": "vim",
     "show_margin": false,
-    "editor_theme": "Pastel On Dark",
+    "editor_theme": "Chrome",
     "reformat_on_save": true,
     "code_formatter": "external",
     "code_formatter_external_command": "/usr/bin/r-air format"
