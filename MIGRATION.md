@@ -90,10 +90,18 @@ git config --global rerere.autoupdate true
 
 ## Shell preferences
 
-The existing personal.sh provides the nvim and qvim format flags
-`--typst` and `--revealjs`. The qvim function defaults to Typst.
-If needed, keep these optional settings in the local file sourced by Bash
-(`~/.config/bash/local.sh`). Check existing settings to avoid duplication.
+The shell package replaces portable-shell. The Bash entry point is still
+`~/.config/bash/personal.sh`. The qvim package now includes the executable
+at `~/.local/bin/qvim`. Keep that directory on PATH. Before moving packages,
+check for directory links and local changes. Retire only links that point to
+the previous personal.sh and bin launcher in this checkout. Leave private
+`~/.config/bash/local.sh` in place. For a fresh install use the README.
+
+Open a new terminal after migrating. Check `type nvim` for the interactive
+function and `type qvim` for the executable. Existing aliases and functions
+take precedence. Both support `--typst` and `--revealjs` before `--`.
+Qvim defaults to Typst. If needed, keep these optional environment settings
+in `~/.config/bash/local.sh`. Check existing settings to avoid duplication.
 
 ```bash
 case ":$PATH:" in

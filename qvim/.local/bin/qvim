@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Keep Qvim independent of interactive shell functions.
+set -eu
+export NVIM_APPNAME=qvim QUARTO_TYPE=typst
+args=()
+while (( $# )); do
+    arg=$1
+    shift
+    case "$arg" in
+        --revealjs|--typst) QUARTO_TYPE=${arg#--} ;;
+        --) args+=(-- "$@"); break ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec nvim "${args[@]}"

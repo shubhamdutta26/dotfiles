@@ -1,0 +1,4 @@
+# Local overrides must remain outside version control and Stow.
+^/\.config/bash/local\.sh$
+\.git
+.+~

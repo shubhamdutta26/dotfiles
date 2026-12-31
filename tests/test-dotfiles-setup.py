@@ -39,14 +39,14 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         result = self.run_setup()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls()), 1)
-        self.assertTrue(self.calls()[0].endswith('--simulate nvim portable-shell'))
+        self.assertTrue(self.calls()[0].endswith('--simulate nvim shell'))
         self.assertFalse((self.home / '.config').exists())
 
     def test_apply_optional(self):
         result = self.run_setup('--apply', 'rstudio', 'positron', 'bin', 'qvim', 'rstudio')
         self.assertEqual(result.returncode, 0, result.stderr)
         preview, apply = self.calls()
-        self.assertTrue(preview.endswith('--simulate nvim portable-shell rstudio positron bin qvim'))
+        self.assertTrue(preview.endswith('--simulate nvim shell rstudio positron bin qvim'))
         self.assertEqual(apply, preview.replace(' --simulate', ''))
         self.assertIn('--no-folding', apply)
 
@@ -60,7 +60,7 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(path.read_text(), 'keep me')
 
     def test_reject_legacy_and_unknown_packages(self):
-        for arg in ('hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
+        for arg in ('portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
             self.assertEqual(self.run_setup('--apply', arg).returncode, 2)
         self.assertEqual(self.calls(), [])
 
@@ -71,7 +71,7 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(len(self.calls()), 1)
         self.assertTrue(
             self.calls()[0].endswith(
-                '--simulate nvim portable-shell foot xcompose'
+                '--simulate nvim shell foot xcompose'
             )
         )
 

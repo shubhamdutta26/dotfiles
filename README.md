@@ -8,8 +8,8 @@ before updating a checkout with active Stow links.
 | Package | Purpose | Installation |
 | --- | --- | --- |
 | nvim | Personal LazyVim settings | Default |
-| portable-shell | Personal Bash functions | Default |
-| qvim | Standalone Quarto editor | Optional |
+| shell | Personal Bash functions | Default |
+| qvim | Standalone Quarto editor and launcher | Optional |
 | rstudio | RStudio preferences | Optional |
 | positron | Positron preferences | Optional |
 | bin | Personal utilities | Optional; review scripts first |
@@ -72,7 +72,10 @@ bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter
 
 ## Qvim
 
-Qvim maintains its own configuration and plugin state.
+Stow qvim to install the editor configuration and its launcher together.
+Ensure `~/.local/bin` is on PATH. Qvim defaults to Typst.
+Use `qvim slides.qmd --revealjs` for slides. Both editor commands accept
+`--typst` and `--revealjs` before a literal `--`.
 
 On ArchCrafted, Qvim uses Noctalia with a Nord fallback.
 

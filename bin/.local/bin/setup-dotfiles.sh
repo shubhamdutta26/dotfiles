@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' 'Usage: setup-dotfiles.sh [--plan|--apply] [--migrate-starter] [bin] [qvim] [rstudio] [positron] [foot] [xcompose]' \
-        'Default: preview nvim and portable-shell; additional packages are opt-in.' \
+        'Default: preview nvim and shell; additional packages are opt-in.' \
         '--apply --migrate-starter: back up only exact known LazyVim starter files.'
 }
 mode=--plan
@@ -12,7 +12,7 @@ case "${1:-}" in
     --plan|--apply) mode=$1; shift ;;
     --help|-h) usage; exit 0 ;;
 esac
-packages=(nvim portable-shell)
+packages=(nvim shell)
 migrate=false
 for pkg in "$@"; do
     case "$pkg" in
@@ -103,7 +103,7 @@ if $migrate; then
     fi
 fi
 args=(-d "$repo" -t "$HOME" --no-folding -v)
-echo "Portable packages: ${packages[*]}"
+echo "Selected packages: ${packages[*]}"
 stow "${args[@]}" --simulate "${packages[@]}"
 if [[ $mode == --apply ]]; then
     stow "${args[@]}" "${packages[@]}"
