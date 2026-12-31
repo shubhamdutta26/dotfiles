@@ -15,13 +15,13 @@ before updating a checkout with active Stow links.
 | bin | deck-export, zettlr-export, sync-writing-stats | Optional |
 | maintenance | arch-cleaner | Optional |
 | local-docs-sync | Local drive backup and restore | Optional |
-| xcompose | Legacy include, pending review | Leave unlinked |
 | zettlr | Zettlr preferences and writing statistics | Manual |
 | zettui | Zettui configuration | Manual |
 | zettui-stats | Zettui statistics | Manual |
 | git | Private local configuration | Never tracked or stowed |
 
 ArchCrafted owns desktop configuration. Monitor examples are for reference.
+ArchCrafted generates `~/.XCompose`. Keep private shortcuts in `~/.XCompose.local` (mode 0600), run `xcompose-refresh`, then restart affected applications.
 Review utility dependencies and machine-specific paths before linking bin.
 
 ### Never stow

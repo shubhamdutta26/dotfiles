@@ -65,8 +65,7 @@ Use a disposable HOME for native tests if you have a local clipboard module.
 
 ## Optional packages
 
-Review personal utilities before selecting bin. Leave xcompose
-unlinked until its external dependencies have been reviewed.
+Review personal utilities before selecting bin. ArchCrafted manages Compose.
 
 ## Setup tests
 

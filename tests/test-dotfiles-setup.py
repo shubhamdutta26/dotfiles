@@ -92,16 +92,12 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
             self.assertEqual(self.run_setup('--apply', arg).returncode, 2)
         self.assertEqual(self.calls(), [])
 
-    @unittest.skipUnless(os.uname().sysname == 'Linux', 'Linux-only packages')
-    def test_linux_optional_packages(self):
-        result = self.run_setup('--plan', 'xcompose')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.calls()), 1)
-        self.assertTrue(
-            self.calls()[0].endswith(
-                '--simulate nvim shell xcompose'
-            )
-        )
+    def test_compose_is_desktop_managed(self):
+        for mode in ('--plan', '--apply'):
+            self.assertEqual(self.run_setup(mode, 'xcompose').returncode, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((ROOT / 'xcompose/.XCompose').exists())
+        self.assertNotIn('xcompose', self.run_setup('--help').stdout)
 
     def test_refuse_custom_stowrc(self):
         (self.home / '.stowrc').write_text('--adopt\n')
