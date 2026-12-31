@@ -125,3 +125,16 @@ path before installing a second copy.
 - **AUR selections** `brave-debloater`, `rstudio-desktop-bin`, `quarto-cli-bin`, `zotero-bin`, `bibata-cursor-theme-bin`, `positron-ide-bin`
 - **Fonts** `otf-libertinus`, `otf-montserrat`, `ttf-firacode-nerd`, `ttf-opensans`, `ttf-ibm-plex`
 - **Optional font** Maple Mono NF (`maplemono-nf`)
+
+## Script locations after Phase 3
+
+Keep the checkout in its permanent location. Use `./install.sh` in the
+repository root. The environment installers now live under `setup/`.
+Update any personal aliases or automation using the old paths.
+
+For a manual transition, check `~/.local/bin` before updating. If the directory
+itself is linked, review that layout first. Retire only symlinks to this
+checkout's previous setup scripts. Move the links for `arch-cleaner` and
+`local-docs-sync` to their respective maintenance and local-docs-sync
+packages if they were installed. The public command names are unchanged.
+Leave other links and local files in place. See the README for Stow previews.

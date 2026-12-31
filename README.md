@@ -12,7 +12,9 @@ before updating a checkout with active Stow links.
 | qvim | Standalone Quarto editor and launcher | Optional |
 | rstudio | RStudio preferences | Optional |
 | positron | Positron preferences | Optional |
-| bin | Personal utilities | Optional; review scripts first |
+| bin | deck-export, zettlr-export, sync-writing-stats | Optional |
+| maintenance | arch-cleaner | Optional |
+| local-docs-sync | Local drive backup and restore | Optional |
 | foot | Legacy theme dependency, pending review | Leave unlinked |
 | xcompose | Legacy include, pending review | Leave unlinked |
 | zettlr | Zettlr preferences and writing statistics | Manual |
@@ -28,6 +30,7 @@ Review utility dependencies and machine-specific paths before linking bin.
 | Folder | Purpose |
 | --- | --- |
 | git | Private local Git configuration |
+| setup | Standalone environment installers |
 | examples | Reference configurations |
 | tests | Automated tests |
 
@@ -53,22 +56,39 @@ greeter, fonts, GTK/Qt and base system configuration.
 From a stable checkout at ~/dotfiles:
 
 ```bash
-bash bin/.local/bin/setup-dotfiles.sh --plan
-bash bin/.local/bin/setup-dotfiles.sh --apply
+./install.sh --plan
+./install.sh --apply
 ```
 
 Optional editor and IDE configurations:
 
 ```bash
-bash bin/.local/bin/setup-dotfiles.sh --plan qvim rstudio positron
-bash bin/.local/bin/setup-dotfiles.sh --apply qvim rstudio positron
+./install.sh --plan qvim rstudio positron
+./install.sh --apply qvim rstudio positron
 ```
 
 If the only conflicts are recognized LazyVim starter files:
 
 ```bash
-bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter
+./install.sh --apply --migrate-starter
 ```
+
+## Scripts
+
+Run `./install.sh` from the checkout to preview the default packages.
+To include the three optional command packages, use `./install.sh --plan bin maintenance local-docs-sync`.
+Use `--apply` after reviewing the preview. Linking these commands does
+not run a cleanup, backup or restore. To link just one package, preview
+with `stow -nv --no-folding -t "$HOME" maintenance` and repeat without
+`-n` if the preview is clean. Substitute the desired package name.
+
+Run environment setup separately when needed. Review each script first.
+
+| Environment | Command |
+| --- | --- |
+| Anaconda | `bash setup/anaconda.sh` |
+| R packages | `Rscript setup/r.R` |
+| Rust | `bash setup/rust.sh` |
 
 ## Qvim
 

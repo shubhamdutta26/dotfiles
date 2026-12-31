@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'bin/.local/bin/setup-dotfiles.sh'
+SCRIPT = ROOT / 'install.sh'
 
 
 @unittest.skipIf(os.geteuid() == 0, 'Run as an ordinary user')
@@ -50,6 +50,34 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(apply, preview.replace(' --simulate', ''))
         self.assertIn('--no-folding', apply)
 
+    def test_optional_tools(self):
+        result = self.run_setup('--plan', 'maintenance', 'local-docs-sync', 'maintenance')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(self.calls()[0].endswith('--simulate nvim shell maintenance local-docs-sync'))
+        self.assertIn(f'-d {ROOT} -t {self.home} ', self.calls()[0])
+
+    def test_script_locations(self):
+        self.assertTrue(os.access(SCRIPT, os.X_OK))
+        for package, names in {
+            'bin': ('deck-export', 'zettlr-export', 'sync-writing-stats'),
+            'maintenance': ('arch-cleaner',),
+            'local-docs-sync': ('local-docs-sync',),
+        }.items():
+            for name in names:
+                self.assertTrue(os.access(ROOT / package / '.local/bin' / name, os.X_OK), name)
+        for name in ('anaconda.sh', 'rust.sh', 'r.R'):
+            self.assertTrue((ROOT / 'setup' / name).is_file())
+        self.assertFalse(list((ROOT / 'bin/.local/bin').glob('setup-*')))
+        for name in ('arch-cleaner', 'local-docs-sync'):
+            self.assertFalse((ROOT / 'bin/.local/bin' / name).exists())
+
+    def test_refuse_linked_bin_directory(self):
+        (self.home / '.local').mkdir()
+        (self.home / '.local/bin').symlink_to(ROOT / 'bin/.local/bin')
+        self.assertNotEqual(self.run_setup('--apply', 'maintenance').returncode, 0)
+        self.assertEqual(self.calls(), [])
+
     def test_failed_preview_does_not_apply(self):
         self.env['FAIL_PREVIEW'] = '1'
         path = self.home / '.config/nvim/lua/config/options.lua'
@@ -60,7 +88,7 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(path.read_text(), 'keep me')
 
     def test_reject_legacy_and_unknown_packages(self):
-        for arg in ('portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
+        for arg in ('setup', 'portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
             self.assertEqual(self.run_setup('--apply', arg).returncode, 2)
         self.assertEqual(self.calls(), [])
 

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: setup-dotfiles.sh [--plan|--apply] [--migrate-starter] [bin] [qvim] [rstudio] [positron] [foot] [xcompose]' \
+    printf '%s\n' 'Usage: install.sh [--plan|--apply] [--migrate-starter] [bin] [maintenance] [local-docs-sync] [qvim] [rstudio] [positron] [foot] [xcompose]' \
         'Default: preview nvim and shell; additional packages are opt-in.' \
         '--apply --migrate-starter: back up only exact known LazyVim starter files.'
 }
@@ -23,7 +23,7 @@ for pkg in "$@"; do
                 exit 2
             fi
             [[ " ${packages[*]} " == *" $pkg "* ]] || packages+=("$pkg") ;;
-        bin|qvim|rstudio|positron)
+        bin|maintenance|local-docs-sync|qvim|rstudio|positron)
             [[ " ${packages[*]} " == *" $pkg "* ]] || packages+=("$pkg") ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -37,8 +37,7 @@ if (( EUID == 0 )); then
     exit 1
 fi
 command -v stow >/dev/null || { echo 'Install GNU Stow first.' >&2; exit 1; }
-repo=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../../..
-repo=$(realpath -- "$repo")
+repo=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 for pkg in "${packages[@]}"; do
     [[ -d "$repo/$pkg" ]] || { echo "Missing package: $pkg" >&2; exit 1; }
 done

@@ -2,7 +2,7 @@
 
 ArchCrafted owns the desktop, Kitty, GTK/Qt, fonts, XCompose, application
 compatibility, basic shell/Git defaults and the base LazyVim starter. This repo
-owns portable editor preferences and personal shell functions. The updated `setup-dotfiles.sh` previews and links only portable packages.
+owns portable editor preferences and personal shell functions. The updated `install.sh` previews and links only portable packages.
 Do not stow all packages at once. See [README.md](README.md) for usage.
 
 ## Editor and Bash (after base LazyVim is installed)
@@ -16,7 +16,7 @@ stow -nv --no-folding -t "$HOME" nvim shell
 If the only conflicts are the three default starter files, close Neovim and run:
 
 ```sh
-bash bin/.local/bin/setup-dotfiles.sh --apply --migrate-starter
+./install.sh --apply --migrate-starter
 ```
 
 The explicit migration compares each existing regular file against the exact
