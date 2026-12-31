@@ -1,51 +1,21 @@
-# Neovim Config
+# Qvim for ArchCrafted
 
-> [!IMPORTANT]
-> The ecosystem around Neovim has changed in such a way that there are on one hand better batteries-included configs – such as LazyVim (https://www.lazyvim.org/) – and on the other hand better starting points that go through making your own config step by step – such as kickstart.nvim (https://github.com/nvim-lua/kickstart.nvim) – that I would recommend for different types of newcomers instead of using this repo as is. As such I'm changing the name from `quarto-nvim-kickstarter` to just my `nvim-config`, because it is most sustainable for this to be the place where I publicly (and recklessly) experiment with my own config and people can can take inspiration from that for their own. And only when I find something to be of general use for more people I incorporate it into one of my plugins (or it's own plugin).
+This profile is adapted from [Jannik Buhr’s Neovim configuration](https://github.com/jmbuhr/nvim-config).
+See [LICENSE](LICENSE) for the original MIT license. The TeX snippets include
+templates adapted from Julian Tao’s examples.
 
-## Plugins written by me
+From the dotfiles checkout, run `./install.sh --plan qvim` and review the
+preview before using `./install.sh --apply qvim`. For just this package,
+preview with `stow -nv --no-folding -t "$HOME" qvim` and omit `-n` to apply.
 
-If you are a user of one or multiple of my plugins (listed below),
-you might benefit from my config in this repo, to see how I personally use them.
+Use `qvim notes.qmd` for Typst or `qvim slides.qmd --revealjs` for slides.
+The launcher sets NVIM_APPNAME=qvim so the profile keeps separate plugins
+and state. The first launch may download plugins.
 
-- <https://github.com/quarto-dev/quarto-nvim>
-- <https://github.com/jmbuhr/otter.nvim>
-- <https://github.com/jmbuhr/cmp-pandoc-references>
-- <https://github.com/jmbuhr/telescope-zotero.nvim>
+The theme loader checks the shared nvim/colors directory under XDG_CONFIG_HOME
+(default ~/.config) every two seconds. It prefers noctalia.lua, then
+archcrafted_nord.lua, then Neovim's built-in default. Use `:echo g:colors_name`
+to inspect the current scheme. Kanagawa and Rose Pine remain available
+for manual selection. A changed shared palette restores automatic selection.
 
-## Videos
-
-You might also benefit from seing this config (or older versions of it) in action.
-
-https://youtube.com/playlist?list=PLabWm-zCaD1axcMGvf7wFxJz8FZmyHSJ7
-
-## Setup
-
-Clone this repo into `~/.config/nvim/` or copy-paste just the parts you like.
-
-This configuration can make use of a "Nerd Font" for icons and symbols.
-Download one here: <https://www.nerdfonts.com/> and set it as your terminal font.
-
-For displaying images in your terminal a recent version of [kitty](https://sw.kovidgoyal.net/kitty/) or [wezterm](https://wezfurlong.org/wezterm/index.html) is required
-as well as the dependecies of [image.nvim](https://github.com/3rd/image.nvim) (see `./lua/plugins/ui.lua`).
-Additionally, if you plan to use this through [tmux](https://github.com/tmux/tmux) make sure to have version >= 3.3a.
-
-If you are unable to install those in your enviroment, disable the plugin by setting `enabled = false`.
-
-Example dependencies install on ubuntu-based systems:
-
-```bash
-sudo apt install imagemagick
-sudo apt install libmagickwand-dev
-sudo apt install liblua5.1-0-dev
-sudo apt install luajit
-sudo apt install tree-sitter-cli
-```
-
-Manually installing luarocks and the magick rock is no longer required, this is handled by [luarocks.nvim](https://github.com/vhyrro/luarocks.nvim).
-
-> [!NOTE] Do this before opening nvim, otherwise `luarocks.nvim`
-> might pick up the wrong luarocks version.
-> If you forgot this step, you can do `:Lazy build luarocks.nvim` again manually after installation
-> to fix it.
-
+The experimental R helpers are in examples/qvim outside the runtime.

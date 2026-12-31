@@ -97,7 +97,8 @@ Ensure `~/.local/bin` is on PATH. Qvim defaults to Typst.
 Use `qvim slides.qmd --revealjs` for slides. Both editor commands accept
 `--typst` and `--revealjs` before a literal `--`.
 
-On ArchCrafted, Qvim uses Noctalia with a Nord fallback.
+Qvim follows Noctalia, then ArchCrafted Nord, then the built-in default.
+See the [Qvim guide](qvim/.config/qvim/README.md) for details.
 
 ## Writing statistics
 
