@@ -1,6 +1,4 @@
-# Migrating to unified Linux dotfiles
-
-ArchCrafted and Omarchy configurations now coexist in one repository.
+# Moving personal settings to ArchCrafted
 
 ## Before updating an existing machine
 
@@ -11,27 +9,42 @@ ArchCrafted and Omarchy configurations now coexist in one repository.
 5. Keep Git identity and credentials in local configuration.
 6. Never stow all packages together.
 
-## Platform-specific migration
+## Before applying the desktop cleanup
 
-ArchCrafted owns its desktop and system configuration.
-Do not stow the Omarchy bash, hypr or monitor packages on ArchCrafted.
+Run the following read-only check from the old checkout before applying
+the patch. It checks for file links and Stow directory links.
 
-Omarchy users may retain their existing compatible configuration links.
+```bash
+python3 - <<'PYTHON'
+from pathlib import Path
+root = Path.cwd()
+for package in ('bash', 'hypr', 'kitty', 'monitors-home', 'monitors-work', 'bin'):
+    base = root / package
+    for src in base.rglob('*'):
+        if package == 'bin' and src.is_file() and src.name != 'setup-omarchy.sh':
+            continue
+        dst = Path.home() / src.relative_to(base)
+        if dst.is_symlink() and dst.resolve() == src.resolve():
+            print(dst, '->', src)
+PYTHON
+```
 
-Other Linux users should select only compatible packages.
+If links appear, pause before applying. Back up personal changes and arrange
+ArchCrafted replacements for the shell and desktop first. Preview removal
+with `stow -nvD -t "$HOME" PACKAGE` for each linked retired package. Only
+after reviewing the preview, run it without `-n`. Keep the current shell open.
+For bin, unlink only the verified obsolete installer symlink. If a parent
+directory is linked, review its other commands before changing ownership.
+Do not remove the entire bin package. Check the equivalent paths manually
+if you used another checkout or a custom Stow target.
 
-The setup script previews Stow operations before applying them.
-Do not use --adopt to resolve conflicts automatically.
+## Personal desktop preferences
 
-## Reference settings for migration from Omarchy to ArchCrafted
-
-The four research shortcuts (Super+Shift+R/P/K/Z), ProtonVPN autostart, Right Alt
-Compose and public scientific Compose entries are already in ArchCrafted.
-Other Omarchy-only shortcuts below were not present in the tested ArchCrafted
-source. If desired, merge reviewed bindings into the existing machine-specific
-`~/.config/hypr/local.lua` (do not overwrite it). Examples below are suggestions,
-not tested live bindings. Check `hyprctl binds` for conflicts and verify the
-commands exist before using them. Omarchy launchers are not needed.
+Check the existing ArchCrafted bindings for Super+Shift+R/P/K/Z (RStudio,
+Positron, Zettlr and Zotero), Proton VPN autostart and Right Alt Compose.
+Check `hyprctl binds` for conflicts before merging any additional shortcuts
+into `~/.config/hypr/local.lua`. Keep SSH connection details in your local
+SSH configuration. These examples are inactive.
 
 | Previous Super+Shift key | Application | Suggested command |
 | --- | --- | --- |
@@ -49,21 +62,16 @@ For example (only if the chord is free):
 hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("signal-desktop"))
 ```
 
-Keep SSH aliases and host addresses privately in `~/.ssh/config` and use your
-existing host names. Steam and SnapGene are not installed by the reviewed
-ArchCrafted manifests; install separately only if needed. The old Omarchy
-installer also set up plugins and optional development packages; these are
-not automatically migrated or uninstalled. Refer to the previous commit if
-any of those packages are still needed.
+Use separate SSH aliases for the two servers. Check installed applications
+before enabling shortcuts. The retired installer also selected metric units
+(`LC_MEASUREMENT=en_GB.UTF-8`) without changing the display language.
 
 `examples/monitors/home.lua` and `examples/monitors/work.lua` preserve the old
 hardware-specific layouts as reference only. Compare with `hyprctl monitors`
 and merge only required rules into your local.lua. In particular the old
 work laptop and first external monitor shared a position; resolve this and
 check lid behavior before applying. Do not replace ArchCrafted's generic
-monitor module. The old Kitty/Foot font size was 14; ArchCrafted currently
-seeds Kitty at 11. Change the ArchCrafted Kitty seed or local preference if
-that is intentional. Foot and its Omarchy configuration remain optional. The qvim config and launcher remain optional; their theme resolver supports Omarchy and ArchCrafted.
+monitor module. The previous Kitty font size was 14.
 
 Git defaults in ArchCrafted cover common aliases, default branch, rebase,
 histogram and rerere. The former Git config also set the preferences below;
@@ -80,9 +88,32 @@ git config --global tag.sort -version:refname
 git config --global rerere.autoupdate true
 ```
 
-The old Bash file additionally added Cargo to PATH, sourced Air's optional
-user installer environment and provided a qvim wrapper. Rustup and the
-optional Rust setup can configure Cargo; add any needed local environment to
-`~/.config/bash/local.sh`. The ArchCrafted system Air package does not require
-the old Air installer hook. The standalone qvim launcher is still available
-if you want a second editor. No live settings are modified by this cleanup.
+## Shell preferences
+
+The existing personal.sh provides the nvim and qvim format flags
+`--typst` and `--revealjs`. The qvim function defaults to Typst.
+If needed, keep these optional settings in the local file sourced by Bash
+(`~/.config/bash/local.sh`). Check existing settings to avoid duplication.
+
+```bash
+case ":$PATH:" in
+    *":$HOME/.cargo/bin:"*) ;;
+    *) export PATH="$HOME/.cargo/bin:$PATH" ;;
+esac
+[[ ! -r "$HOME/.config/air/env.sh" ]] || source "$HOME/.config/air/env.sh"
+```
+
+## Previous package selections
+
+Use this inventory to compare with ArchCrafted and local needs. Names are
+historical. No packages are installed or removed by this patch. The old
+installer also offered Posit Air separately. Check the RStudio formatter
+path before installing a second copy.
+
+- **Development** `base-devel`, `git`, `github-cli`, `stow`, `cmake`, `ninja`, `gcc-fortran`, `clang`, `llvm`, `lldb`, `pkgconf`, `openssl`, `gnupg`, `openssh`, `gtk3`, `gtk4`, `webkitgtk-6.0`, `webkit2gtk-4.1`, `python`, `python-gobject`, `python-pip`, `python-pipx`, `nodejs`, `npm`, `jq`, `gawk`, `pacman-contrib`, `libsecret`, `tree-sitter-cli`, `wget`
+- **R and native libraries** `r`, `curl`, `libxml2`, `libgit2`, `libssh2`, `libsodium`, `icu`, `zlib`, `xz`, `bzip2`, `cairo`, `pango`, `fontconfig`, `freetype2`, `harfbuzz`, `fribidi`, `libpng`, `libjpeg-turbo`, `libtiff`, `libwebp`, `imagemagick`, `glpk`, `gsl`, `sqlite`, `libuv`
+- **Applications and utilities** `zettlr`, `pika-backup`, `signal-desktop`, `tailscale`, `proton-vpn-gtk-app`, `typst`, `pandoc-cli`, `libreoffice-fresh`, `jre-openjdk`, `parted`, `dosfstools`, `exfatprogs`
+- **TeX Live** `texlive-xetex`, `texlive-fontsrecommended`, `texlive-latexrecommended`, `texlive-latexextra`, `texlive-plaingeneric`, `texlive-luatex`, `texlive-fontsextra`
+- **AUR selections** `brave-debloater`, `rstudio-desktop-bin`, `quarto-cli-bin`, `zotero-bin`, `bibata-cursor-theme-bin`, `positron-ide-bin`
+- **Fonts** `otf-libertinus`, `otf-montserrat`, `ttf-firacode-nerd`, `ttf-opensans`, `ttf-ibm-plex`
+- **Optional font** Maple Mono NF (`maplemono-nf`)

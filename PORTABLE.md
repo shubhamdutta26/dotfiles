@@ -33,13 +33,6 @@ The three editor files are now symlinks to the repo. Leave all other LazyVim
 files, plugin extras, lockfiles and the live config directory untouched.
 The ArchCrafted-managed Bash block sources the portable fragment automatically
 (after migrating it with `python3 scripts/personal_shell.py` in ArchCrafted).
-On another distro, add this outside managed blocks in your own `.bashrc`:
-
-```sh
-[[ ! -r "$HOME/.config/bash/personal.sh" ]] || source "$HOME/.config/bash/personal.sh"
-[[ ! -r "$HOME/.config/bash/local.sh" ]] || source "$HOME/.config/bash/local.sh"
-```
-
 Keep author name, private paths and credentials in the non-tracked local file.
 An existing custom `nvim` alias or function is preserved; reconcile it manually
 if it conflicts. Start a new terminal and test new filenames:
@@ -50,9 +43,8 @@ nvim document.qmd
 nvim slides.qmd --revealjs
 ```
 
-Qvim is available as an optional package with ArchCrafted, Omarchy and standalone theme providers. For changes to these files, edit the linked files
-and review the repository diff before committing. Never commit credentials or
-private Compose content. Desktop, shell and Compose packages are retained for compatible Linux environments. Git configuration remains local and untracked.
+Qvim is optional. Review linked files before committing.
+Keep Git configuration and private Compose content local.
 See [MIGRATION.md](MIGRATION.md) before changing existing Stow links.
 The R setup script can be invoked directly, separately from the installer.
 RStudio and Positron remain optional portable packages. Zettui is unchanged.
@@ -73,13 +65,8 @@ Use a disposable HOME for native tests if you have a local clipboard module.
 
 ## Optional packages
 
-The setup script accepts bin, qvim, rstudio, positron, foot
-and xcompose as explicit optional packages.
-
-Review personal utilities before selecting bin.
-
-Desktop configurations and application data require manual review.
-Do not overwrite ArchCrafted-managed files with Omarchy configurations.
+Review personal utilities before selecting bin. Leave foot and xcompose
+unlinked until their external dependencies have been reviewed.
 
 ## Setup tests
 
