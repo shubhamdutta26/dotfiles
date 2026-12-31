@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: install.sh [--plan|--apply] [--migrate-starter] [bin] [maintenance] [local-docs-sync] [qvim] [rstudio] [positron] [foot] [xcompose]' \
+    printf '%s\n' 'Usage: install.sh [--plan|--apply] [--migrate-starter] [bin] [maintenance] [local-docs-sync] [qvim] [rstudio] [positron] [xcompose]' \
         'Default: preview nvim and shell; additional packages are opt-in.' \
         '--apply --migrate-starter: back up only exact known LazyVim starter files.'
 }
@@ -17,7 +17,7 @@ migrate=false
 for pkg in "$@"; do
     case "$pkg" in
         --migrate-starter) migrate=true ;;
-        foot|xcompose)
+        xcompose)
             if [[ $(uname -s) != Linux ]]; then
                 echo "$pkg is supported only on Linux." >&2
                 exit 2

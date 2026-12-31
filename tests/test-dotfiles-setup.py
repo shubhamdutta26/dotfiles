@@ -88,18 +88,18 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(path.read_text(), 'keep me')
 
     def test_reject_legacy_and_unknown_packages(self):
-        for arg in ('setup', 'portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
+        for arg in ('foot', 'setup', 'portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
             self.assertEqual(self.run_setup('--apply', arg).returncode, 2)
         self.assertEqual(self.calls(), [])
 
     @unittest.skipUnless(os.uname().sysname == 'Linux', 'Linux-only packages')
     def test_linux_optional_packages(self):
-        result = self.run_setup('--plan', 'foot', 'xcompose')
+        result = self.run_setup('--plan', 'xcompose')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.calls()), 1)
         self.assertTrue(
             self.calls()[0].endswith(
-                '--simulate nvim shell foot xcompose'
+                '--simulate nvim shell xcompose'
             )
         )
 

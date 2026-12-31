@@ -15,7 +15,6 @@ before updating a checkout with active Stow links.
 | bin | deck-export, zettlr-export, sync-writing-stats | Optional |
 | maintenance | arch-cleaner | Optional |
 | local-docs-sync | Local drive backup and restore | Optional |
-| foot | Legacy theme dependency, pending review | Leave unlinked |
 | xcompose | Legacy include, pending review | Leave unlinked |
 | zettlr | Zettlr preferences and writing statistics | Manual |
 | zettui | Zettui configuration | Manual |
