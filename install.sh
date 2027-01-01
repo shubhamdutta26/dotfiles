@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Install only portable configuration, never the desktop or application data.
+# Link personal settings and commands with GNU Stow.
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: install.sh [--plan|--apply] [--migrate-starter] [bin] [maintenance] [local-docs-sync] [qvim] [rstudio] [positron]' \
-        'Default: preview nvim and shell; additional packages are opt-in.' \
-        '--apply --migrate-starter: back up only exact known LazyVim starter files.'
+    cat <<'HELP'
+Usage: ./install.sh [--plan|--apply] [packages...]
+Default: preview nvim and shell. Add optional packages by name.
+Editors: qvim rstudio positron
+Tools:   bin maintenance local-docs-sync cloud-backup
+Use --apply --migrate-starter only for known LazyVim starter files.
+HELP
 }
 mode=--plan
 case "${1:-}" in
@@ -14,13 +18,22 @@ case "${1:-}" in
 esac
 packages=(nvim shell)
 migrate=false
+tools=(nvim)
 for pkg in "$@"; do
     case "$pkg" in
-        --migrate-starter) migrate=true ;;
-        bin|maintenance|local-docs-sync|qvim|rstudio|positron)
-            [[ " ${packages[*]} " == *" $pkg "* ]] || packages+=("$pkg") ;;
+        --migrate-starter) migrate=true; continue ;;
+        qvim) tools+=(quarto git) ;;
+        rstudio|positron) tools+=("$pkg") ;;
+        bin)
+            tools+=(python3 pandoc "${CHROMIUM_BIN:-chromium}")
+            command -v decktape >/dev/null || tools+=(npx)
+            ;;
+        maintenance) tools+=(pacman paccache) ;;
+        local-docs-sync) tools+=(rsync cryptsetup python3) ;;
+        cloud-backup) tools+=(restic rclone python3) ;;
         *) usage >&2; exit 2 ;;
     esac
+    [[ " ${packages[*]} " == *" $pkg "* ]] || packages+=("$pkg")
 done
 if $migrate && [[ $mode != --apply ]]; then
     echo '--migrate-starter requires --apply; --plan never moves files.' >&2
@@ -30,7 +43,18 @@ if (( EUID == 0 )); then
     echo 'Run as your regular user, not root.' >&2
     exit 1
 fi
-command -v stow >/dev/null || { echo 'Install GNU Stow first.' >&2; exit 1; }
+command -v stow >/dev/null || { echo 'Install GNU Stow first with sudo pacman -S --needed stow.' >&2; exit 1; }
+# Missing applications do not prevent linking their settings.
+missing=()
+for tool in "${tools[@]}"; do
+    command -v -- "$tool" >/dev/null && continue
+    [[ " ${missing[*]} " == *" $tool "* ]] || missing+=("$tool")
+done
+if (( ${#missing[@]} )); then echo "Missing commands: ${missing[*]}" >&2; fi
+if [[ " ${packages[*]} " == *" bin "* ]]; then
+    /usr/bin/python3 -I -c 'import yaml' 2>/dev/null ||
+        echo 'For EPUB export, run sudo pacman -S --needed python-yaml.' >&2
+fi
 repo=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 for pkg in "${packages[@]}"; do
     [[ -d "$repo/$pkg" ]] || { echo "Missing package: $pkg" >&2; exit 1; }

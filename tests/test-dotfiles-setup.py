@@ -57,6 +57,21 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertTrue(self.calls()[0].endswith('--simulate nvim shell maintenance local-docs-sync'))
         self.assertIn(f'-d {ROOT} -t {self.home} ', self.calls()[0])
 
+    def test_selected_dependencies_are_advisory(self):
+        # Restrict PATH so the result does not depend on installed applications.
+        for name in ('bash', 'dirname', 'realpath', 'find'):
+            (self.home / name).symlink_to(shutil.which(name))
+        self.env['PATH'] = str(self.home)
+        preview = self.run_setup()
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertNotIn('restic', preview.stderr)
+        selected = self.run_setup('cloud-backup', 'bin')
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertIn('restic', selected.stderr)
+        self.assertEqual(selected.stderr.count('rclone'), 1)
+        self.assertIn('pandoc', selected.stderr)
+        self.assertTrue(self.calls()[-1].endswith('--simulate nvim shell cloud-backup bin'))
+
     def test_script_locations(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
         for package, names in {
@@ -88,7 +103,7 @@ if [[ " $* " == *" --simulate "* ]]; then exit "${FAIL_PREVIEW:-0}"; fi
         self.assertEqual(path.read_text(), 'keep me')
 
     def test_reject_legacy_and_unknown_packages(self):
-        for arg in ('foot', 'setup', 'portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
+        for arg in ('proton-sync', 'foot', 'setup', 'portable-shell', 'hypr', 'git', 'zettui', 'zettui-stats', 'zettlr', 'bash', 'kitty', 'monitors-home', 'monitors-work', '--adopt'):
             self.assertEqual(self.run_setup('--apply', arg).returncode, 2)
         self.assertEqual(self.calls(), [])
 

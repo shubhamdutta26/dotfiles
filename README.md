@@ -15,6 +15,7 @@ before updating a checkout with active Stow links.
 | bin | deck-export, zettlr-export, sync-writing-stats | Optional |
 | maintenance | arch-cleaner | Optional |
 | local-docs-sync | Local drive backup and restore | Optional |
+| cloud-backup | Restic cloud backups | Optional |
 | zettlr | Zettlr preferences and writing statistics | Manual |
 | zettui | Zettui configuration | Manual |
 | zettui-stats | Zettui statistics | Manual |
@@ -33,7 +34,22 @@ Review utility dependencies and machine-specific paths before linking bin.
 | examples | Reference configurations |
 | tests | Automated tests |
 
-Install GNU Stow and the required applications separately.
+## Install
+
+Run from `~/dotfiles`. Install GNU Stow with `sudo pacman -S --needed stow` if needed.
+The installer previews by default. It reports missing tools for selected packages
+without installing software or running any backup.
+
+```bash
+./install.sh                    # preview nvim and shell
+./install.sh --apply            # link nvim and shell
+./install.sh bin qvim           # preview with two additional packages
+./install.sh --apply bin qvim   # link the same selection
+```
+
+Run `./install.sh --help` for package names. If only the original LazyVim
+starter files conflict, close Neovim and use `./install.sh --apply --migrate-starter`
+to back them up first. See [setup details](PORTABLE.md).
 
 ### Zettlr
 
@@ -47,39 +63,11 @@ stow -v --no-folding -t "$HOME" zettlr
 Apply only if the preview is clean.
 Never replace newer statistics with an older snapshot.
 
-## ArchCrafted
-
-ArchCrafted manages the desktop, Noctalia, Hyprland, Kitty,
-greeter, fonts, GTK/Qt and base system configuration.
-
-From a stable checkout at ~/dotfiles:
-
-```bash
-./install.sh --plan
-./install.sh --apply
-```
-
-Optional editor and IDE configurations:
-
-```bash
-./install.sh --plan qvim rstudio positron
-./install.sh --apply qvim rstudio positron
-```
-
-If the only conflicts are recognized LazyVim starter files:
-
-```bash
-./install.sh --apply --migrate-starter
-```
-
 ## Scripts
 
-Run `./install.sh` from the checkout to preview the default packages.
-To include the three optional command packages, use `./install.sh --plan bin maintenance local-docs-sync`.
-Use `--apply` after reviewing the preview. Linking these commands does
-not run a cleanup, backup or restore. To link just one package, preview
-with `stow -nv --no-folding -t "$HOME" maintenance` and repeat without
-`-n` if the preview is clean. Substitute the desired package name.
+To link just one package, preview with
+`stow -nv --no-folding -t "$HOME" maintenance` and repeat without `-n`
+if the preview is clean. Substitute the desired package name.
 
 Run environment setup separately when needed. Review each script first.
 
