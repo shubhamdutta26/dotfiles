@@ -756,12 +756,14 @@ class Backup:
             args.append("--read-data")
         self.r(name, *args)
 
-    def retain(self, name, protected_run):
+    def retain(self, name, protected_run, verified):
         if not self.config.retention:
             say(f"{name}: retention disabled pending recovery test.", kind="info")
             return
         self.bind_existing(name)
         snaps = approved(self.snapshots(name))
+        if snaps != verified:
+            raise Error(f"{name}: approved snapshots changed after verification; retention stopped")
         keep = snaps[-KEEP:]
         if protected_run not in {s.run for s in keep}:
             raise Error(f"{name}: latest copied run is not in retention set; check system clock")
@@ -793,6 +795,7 @@ class Backup:
         self.progress.set("local", "Checked",
                           "Check passed; retention deferred" if self.config.retention else "Check passed; retention disabled")
         say("Local repository check passed.", kind="success")
+        verified = {"local": snaps}
         errors = []
         for name in CLOUDS:
             try:
@@ -816,10 +819,9 @@ class Backup:
                     raise Error(f"{name}: could not verify every selected snapshot")
                 self.progress.step(name, "Checking repository integrity")
                 self.check(name)
-                self.progress.step(name, "Applying configured retention" if self.config.retention else "Retention disabled")
-                self.retain(name, latest_run)
-                self.progress.set(name, "Complete", "Selected snapshots confirmed; check passed")
-                say(f"{name}: SUCCESS", kind="success")
+                verified[name] = approved(after.values())
+                self.progress.set(name, "Checked", "Snapshots confirmed; retention deferred")
+                say(f"{name}: replication verified", kind="success")
             except (Error, OSError) as exc:
                 errors.append(name)
                 self.progress.finish_active("Failed")
@@ -827,8 +829,13 @@ class Backup:
         if errors:
             raise Error("Cloud operation incomplete: " + ", ".join(errors) +
                         ". Local snapshots preserved; run cloud-backup sync to retry.")
+        # Never start expiration while a provider still needs copying or checking.
+        for name in CLOUDS:
+            self.progress.step(name, "Applying configured retention" if self.config.retention else "Retention disabled")
+            self.retain(name, latest_run, verified[name])
+            self.progress.set(name, "Complete", "Selected snapshots confirmed; check passed")
         self.progress.step("local", "Applying configured retention" if self.config.retention else "Retention disabled")
-        self.retain("local", latest_run)
+        self.retain("local", latest_run, verified["local"])
         self.progress.set("local", "Complete", "Repository check passed")
         say("All providers verified successfully.", kind="success", gap=True)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Backup main PC NVMe to internal 120GB HDD
+# Back up Documents to the registered encrypted drive.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -228,7 +228,6 @@ except (OSError, ValueError) as e:
 PYTHON
 }
 preflight() {
-    local scan=${1:-full}
     verify_mount; refresh_mounts
     [[ -d $DOCS && $(realpath -e "$DOCS") == "$DOCS" && -d $DISK_DOCS && ! -L $DISK_DOCS && -d $DISK_RECOVERY && ! -L $DISK_RECOVERY ]] || die 'Missing or unsafe Documents/recovery root.'
     [[ $DOCS != "$MOUNT" && $DOCS != "$MOUNT/"* && $MOUNT != "$DOCS/"* ]] || die 'Documents and backup overlap.'
@@ -242,10 +241,8 @@ preflight() {
     for p in "${SELECTED[@]}"; do
         check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p && -r $SRC/$p && -x $SRC/$p ]] || die "Selected source missing or unreadable: $SRC/$p"
-        if [[ $scan == full ]]; then
-            printf 'Checking folder metadata: %s\n' "$p"
-            check_tree "$SRC/$p" "$DST/$p" || die 'Resolve file-type conflicts or unsupported files manually; no transfer started.'
-        fi
+        printf 'Checking folder metadata: %s\n' "$p"
+        check_tree "$SRC/$p" "$DST/$p" || die 'Resolve file-type conflicts or unsupported files manually; no transfer started.'
         if ((MIRROR)); then
             [[ -n $(find "$SRC/$p" -xdev ! -type d -print -quit) ]] || die "Mirror refused: selected source has no files: $SRC/$p"
         fi
@@ -254,17 +251,27 @@ preflight() {
 # Rsync's standard local transfer creates a temporary file then renames it.
 # No --inplace, --remove-source-files, --delete-excluded or --ignore-errors.
 make_flags() {
-    FLAGS=(-rlptH --one-file-system --mkpath --itemize-changes --out-format='%i %n%L' --backup)
+    FILTERS=()
+    FLAGS=(-rlptH --one-file-system --mkpath --itemize-changes --out-format='%i %l %M %n%L' --backup)
     if ((CHECKSUM || VERIFY_ONLY)); then FLAGS+=(--checksum); fi
     if ((MIRROR)); then FLAGS+=(--delete-delay); fi
     if ((USE_EXCLUDES)); then
-        local p; for p in "${PATTERNS[@]}"; do FLAGS+=("--exclude=$p"); done
+        local p; for p in "${PATTERNS[@]}"; do FILTERS+=("--exclude=$p"); done
         if [[ -e $EXCLUDES || -L $EXCLUDES ]]; then
             [[ -f $EXCLUDES && ! -L $EXCLUDES && -r $EXCLUDES ]] || die 'Unsafe custom exclusion file.'
             # Snapshot literal patterns; never reread a changing file mid-operation.
             local -a patterns; mapfile -t patterns < "$EXCLUDES"
-            for p in "${patterns[@]}"; do [[ -z $p || $p == \#* || $p == \;* ]] || FLAGS+=("--exclude=$p"); done
+            for p in "${patterns[@]}"; do [[ -z $p || $p == \#* || $p == \;* ]] || FILTERS+=("--exclude=$p"); done
         fi
+    fi
+    FLAGS+=("${FILTERS[@]}")
+}
+# Use the same frozen exclusion patterns as the preview and transfer.
+check_mirror_source() {
+    (( MIRROR )) || return 0
+    if ! rsync -rlx --list-only "${FILTERS[@]}" -- "$1/" |
+        awk '/^[-l]/ {found=1} END {exit !found}'; then
+        die "Mirror refused: cannot list any included files under $1"
     fi
 }
 run_plan() {
@@ -273,6 +280,7 @@ run_plan() {
     for p in "${SELECTED[@]}"; do
         verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p ]] || die 'Source disappeared.'
+        check_mirror_source "$SRC/$p"
         printf '\n--- %s ---\n' "$p" | tee -a "$out" || die 'Cannot write preview log.'
         rsync "${FLAGS[@]}" --dry-run --stats --info=flist2 "--backup-dir=$RECOVERY/.preview-unused/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$out" || die 'Preview failed. Nothing transferred.' 
     done
@@ -293,6 +301,7 @@ transfer_apply() {
     for p in "${SELECTED[@]}"; do
         verify_mount; check_path "$SRC" "$p"; check_path "$DST" "$p"
         [[ -d $SRC/$p ]] || die "Source disappeared; transfer incomplete. See $log and $run"
+        check_mirror_source "$SRC/$p"
         printf '\n--- %s ---\n' "$p" | tee -a "$log" || die 'Cannot write transfer log.'
         if ! rsync "${FLAGS[@]}" --stats --info=progress2 "--backup-dir=$run/$p" -- "$SRC/$p/" "$DST/$p/" 2>&1 | tee -a "$log"; then
             die "Transfer or logging failed. Earlier folders/files may have changed. See $log and $run. Do not reverse-sync blindly."
@@ -349,19 +358,18 @@ transfer_flow() {
     if ! confirm "$phrase"; then echo 'Cancelled; no documents changed.'; offer_lock; return 0; fi
     # Revalidate identities, selected paths, mounts, and free space.
     # The preview is not a snapshot: close editors and other sync processes.
-    if ((MIRROR)); then
-        heading 'Rechecking exact mirror before deletion'
-        preflight
-        local recheck; recheck=$(mktemp "$LOGS/$direction-recheck-XXXXXXXX.log")
-        run_plan "$recheck"
-        if ! cmp -s <(plan_items "$preview") <(plan_items "$recheck"); then
-            die "Mirror plan changed; no transfer started. Review $recheck and rerun."
-        fi
-        plan_space "$recheck"
-    else
-        preflight shallow
-        plan_space "$preview"
+    heading 'Rechecking changes before transfer'
+    preflight
+    local recheck
+    recheck=$(mktemp "$LOGS/$direction-recheck-XXXXXXXX.log")
+    run_plan "$recheck"
+    plan_items "$preview" > "$preview.items" || die 'Cannot read original preview.'
+    plan_items "$recheck" > "$recheck.items" || die 'Cannot read repeat preview.'
+    if ! cmp -s "$preview.items" "$recheck.items"; then
+        die "Plan changed. No transfer started. Review $recheck and rerun."
     fi
+    rm -f -- "$preview.items" "$recheck.items"
+    plan_space "$recheck"
     verify_mount
     mkdir -p -- "$RECOVERY"; check_dir "$RECOVERY"
     run=$(mktemp -d "$RECOVERY/$(date +%Y%m%d-%H%M%S)-XXXXXXXX")
@@ -422,7 +430,7 @@ Local Documents Sync 2.2
   local-docs-sync --register DEV  Register an already encrypted/mounted partition
   local-docs-sync --backup --mirror   Advanced: exact mirror (extra confirmation)
   local-docs-sync --restore --mirror  Advanced: exact mirror (extra confirmation)
-  local-docs-sync --verify        Read-only full checksum audit (NVMe -> SSD)
+  local-docs-sync --verify        Read-only full checksum audit (Documents to registered drive)
   Add --checksum to backup/restore for full comparison and post-transfer audit.
   Add --exclude to either direction to use the previous exclusion patterns.
   Edit the FOLDERS array at the top of this executable to change the folder list.
@@ -442,7 +450,7 @@ main() {
     refresh_mounts; no_submounts "$HOME" "$CFG"
     check_dir "$HOME/.config"; check_dir "$CFG"; mkdir -p -- "$CFG"
     [[ ! -L $CFG/operation.lock ]] || die 'Unsafe lock path.'
-    exec 9>"$CFG/operation.lock"; flock -n 9 || die 'Another local backup/restore/drive operation is running.'
+    exec 9>>"$CFG/operation.lock"; flock -n 9 || die 'Another local backup/restore/drive operation is running.'
     # Never claim that a failure automatically re-locks the drive.
     trap 'rc=$?; if ((rc != 0)) && { [[ -e $MAPPER || -L $MAPPER ]] || is_mounted; }; then if [[ -f $IDENTITY ]]; then printf "\nDrive may still be unlocked. When safe, run local-docs-sync --lock.\n" >&2; else printf "\nRegistration incomplete. Drive may still be unlocked. Inspect lsblk -f; do not format the drive again.\n" >&2; fi; fi' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM

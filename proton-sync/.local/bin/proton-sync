@@ -2,6 +2,7 @@
 """Manual one-way Proton Drive transfers with destination recovery history."""
 import argparse
 import fcntl
+import json
 from fnmatch import fnmatchcase
 import os
 from pathlib import Path, PurePosixPath
@@ -108,7 +109,24 @@ def rclone(args, capture=False):
         fail(f"rclone exited {result.returncode}; stopping. Inspect any printed recovery path before retrying.")
     return result.stdout if capture else None
 
+def inventory(source, filters):
+    entries = json.loads(rclone(["lsjson", source, "--recursive", "--files-only", *filters], capture=True))
+    if not isinstance(entries, list) or not entries:
+        fail(f"Source has no included files: {source}. No changes applied.")
+    result = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("Path"), str):
+            fail("Invalid source listing. No changes applied.")
+        key = entry["Path"]
+        if not key or key in result or type(entry.get("Size")) is not int:
+            fail("Incomplete or duplicate source entry. Check the source before retrying.")
+        result[key] = (entry["Size"], entry.get("ModTime"))
+    return result
+
+
 def local_tree(path, direction):
+    if path.resolve() != path:
+        fail(f"Local path now passes through a symlink: {path}")
     if not path.exists():
         if path.is_symlink() or direction == "upload":
             fail(f"Local source is missing: {path}")
@@ -153,12 +171,8 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
     remote_path = f"{REMOTE}:{cloud}"
     source, destination = (str(path), remote_path) if direction == "upload" else (remote_path, str(path))
     # Never allow an empty or unreadable source to erase a destination.
-    # lsf validates the actual remote source, too.
     filters = exclusion_args()
-    source_listing = ["lsf", source, "--recursive", "--files-only", *filters]
-    source_files = rclone(source_listing, capture=True)
-    if not source_files.strip():
-        fail(f"Source has no included files: {source}. No changes applied.")
+    before = inventory(source, filters)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:10]
     if direction == "upload":
         archive = f"{REMOTE}:{HISTORY}/{name}/{stamp}"
@@ -182,8 +196,10 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
         fail("Cancelled; no transfer performed for this folder.")
     # Revalidate local path and source immediately before writing.
     local_tree(path, direction)
-    if not rclone(source_listing, capture=True).strip():
-        fail("Source has no included files; cancelled.")
+    if inventory(source, filters) != before:
+        fail("Source listing changed after preview. Review a fresh preview before transferring.")
+    if direction == "download" and Path(archive).resolve() != Path(archive):
+        fail("Recovery path now passes through a symlink.")
     rclone(command)
     check = ["check", source, destination, *filters]
     if not mirror:
@@ -191,7 +207,8 @@ def transfer(name, path, cloud, direction, mirror, preview_only, full_verify):
     if full_verify:
         check += ["--download"]
     rclone(check)
-    print(f"VERIFIED: {name}. Recovery path (if any files were archived): {archive}")
+    level = "downloaded content" if full_verify else "rclone check, possibly size only"
+    print(f"VERIFIED ({level}): {name}. Recovery path (if any files were archived): {archive}")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -232,6 +249,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (SafetyError, OSError, EOFError, KeyboardInterrupt) as exc:
+    except (SafetyError, OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
         print(f"Stopped: {exc or 'cancelled'}", file=sys.stderr)
         sys.exit(1)

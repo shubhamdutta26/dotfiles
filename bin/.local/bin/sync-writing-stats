@@ -3,6 +3,7 @@
 Close both apps before running. Never add cumulative totals together.
 """
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import json
@@ -34,8 +35,11 @@ def unique_object(pairs):
 def read(path):
     try:
         with path.open(encoding='utf-8') as f:
-            return json.load(f, object_pairs_hook=unique_object,
+            data = json.load(f, object_pairs_hook=unique_object,
                              parse_constant=lambda s: (_ for _ in ()).throw(ValueError(f'Invalid JSON constant: {s}')))
+            if data is None:
+                raise ValueError(f'Unexpected null statistics file: {path}')
+            return data
     except FileNotFoundError:
         if path.is_symlink():
             raise ValueError(f'Broken symlink: {path}')
@@ -86,6 +90,25 @@ def common(obj):
     return {k: obj[k] for k in COMMON}
 
 
+@contextmanager
+def locked(path, preview):
+    # A preview must not create a folder or lock in a Stow checkout.
+    if preview and not path.exists() and not path.is_symlink():
+        yield
+        return
+    if not preview:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDONLY if preview else os.O_RDWR | os.O_CREAT)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f'Invalid lock file: {path}')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def sync(args):
     home = Path.home()
     lr = args.zettlr or xdg('XDG_CONFIG_HOME', home / '.config') / 'Zettlr/stats.json'
@@ -96,14 +119,11 @@ def sync(args):
         raise ValueError('The two statistics paths refer to the same file. Keep separate files.')
     if checkpoint.resolve() in (lr.resolve(), ui.resolve()):
         raise ValueError('Checkpoint must not be a statistics file.')
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / 'sync.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Match Zettui's advisory lock on the resolved statistics file.
-        target = ui.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with Path(str(target) + '.lock').open('a') as ui_lock:
-            fcntl.flock(ui_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if checkpoint.is_symlink():
+        raise ValueError('Sync checkpoint must not be a symbolic link.')
+    targets = (lr.resolve(), ui.resolve())
+    with locked(state / 'sync.lock', args.dry_run):
+        with locked(Path(str(targets[1]) + '.lock'), args.dry_run):
             lr_raw, ui_raw, base_raw = read(lr), read(ui), read(checkpoint)
             l = validate(lr_raw, lr)
             u = validate(ui_raw, ui, extensions=True)
@@ -115,6 +135,8 @@ def sync(args):
                     raise ValueError('The explicitly selected source file does not exist.')
                 reason = f'Explicit source: {args.prefer} (replaces shared totals in the other app)'
             elif base is None:
+                if lr_raw is None and ui_raw is None:
+                    raise ValueError('No writing history found in either application. Nothing to sync.')
                 if a == b:
                     chosen, reason = a, 'Identical totals; initialize checkpoint'
                 else:
@@ -149,6 +171,9 @@ def sync(args):
                 print(f'Backup: {backup}')
                 # Each file is atomic; checkpoint last. Interrupted runs fail safe
                 # if the next run detects an ambiguous change in both files.
+                if ((lr.resolve(), ui.resolve()) != targets or
+                        (read(lr), read(ui), read(checkpoint)) != (lr_raw, ui_raw, base_raw)):
+                    raise ValueError(f'Statistics changed during sync. No totals overwritten. Backup: {backup}')
                 if change_lr:
                     atomic_write(lr, new_lr)
                 if change_ui:

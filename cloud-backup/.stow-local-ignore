@@ -1,5 +1,5 @@
 # Only .local/bin/cloud-backup is installed into the home directory.
-^/README\.md$
+^/[^/]+\.md$
 ^/migrate\.py$
 ^/tests$
 ^/\.gitignore$

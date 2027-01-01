@@ -3,19 +3,11 @@
 Manual one-way transfer between selected local folders and the existing
 `proton-drive:` rclone remote. Arch Linux; requires Python 3, rclone and GNU Stow.
 
-## Install into dotfiles
+## Installation
 
-Extract the ZIP into your dotfiles repository (do not overwrite an existing package):
-
-```bash
-cd ~/dotfiles
-unzip -n ~/Downloads/proton-sync.zip
-stow --no-folding -t "$HOME" proton-sync
-proton-sync list
-```
-
-If needed, add `~/.local/bin` to PATH. The package contains only
-`proton-sync/.local/bin/proton-sync`. No credentials or backup data are included.
+From the dotfiles checkout, preview with `stow -nv --no-folding -t "$HOME" proton-sync`.
+Review conflicts and repeat without `-n` to install. Run `proton-sync list`
+to review the configured paths. No credentials or backup data belong here.
 
 ## Configure folders
 
@@ -35,7 +27,8 @@ FOLDERS = {
 }
 ```
 
-Only the disposable `test` profile is enabled initially. Use the actual cloud
+The checkout already defines seven profiles, including work and personal.
+The example `test` profile must be added separately before using the examples. Use the actual cloud
 folder path for existing data. Choose independent, non-overlapping folder pairs;
 do not select the home directory, cloud root or recovery history.
 
@@ -54,8 +47,10 @@ proton-sync upload test --full-verify   # transfer then byte-level verification
 ```
 
 Every transfer displays source, destination and recovery location, runs a dry
-run, and requires a typed confirmation (e.g. `UPLOAD COPY test`). The script
-checks the files afterward. `--full-verify` reads content from both sides and
+run, and requires a typed confirmation (e.g. `UPLOAD COPY test`). After confirmation the script checks source paths, sizes and modification
+times again. A changed listing cancels the transfer. This comparison cannot
+detect every content change. Normal post-transfer checks may compare only
+sizes when the endpoints lack a shared hash. `--full-verify` reads content from both sides and
 may consume substantial bandwidth. No timer or bidirectional sync is installed.
 
 ## Safety
@@ -86,7 +81,7 @@ may consume substantial bandwidth. No timer or bidirectional sync is installed.
 
 ## Live test before using important files
 
-First use the existing disposable `Test_folder`:
+Create a disposable `Test_folder` and configure the example `test` profile first.
 
 1. Run `proton-sync upload test --dry-run`. Confirm the destination.
 2. Run `proton-sync upload test`, then change a disposable local file and repeat.
@@ -99,22 +94,12 @@ First use the existing disposable `Test_folder`:
 5. Open a downloaded file to verify it is readable. Do not use the important
    folders until these tests succeed.
 
-Offline validation: real rclone local-alias integration passed for upload,
-download, non-deleting copies, overwrite/deletion recovery, both mirror
-directions, full verification, dry run, cancellation and the empty-source guard.
-Live Proton API behavior has not been tested by this package's author.
+## Offline test
 
-## Git
+Run `python3 tests/test-backup-sync.py` from the checkout. With rclone installed,
+the test uses a temporary local alias. Live Proton behavior requires a separate
+test with disposable files.
 
-```bash
-cd ~/dotfiles
-git add proton-sync PROTON-SYNC.md
-git diff --cached
-git commit -m "Add protected Proton Drive transfer utility"
-git push
-```
-
-Only commit these script/docs files if appropriate for your repository.
 Never commit `~/.config/rclone/rclone.conf`, authentication tokens, passwords,
 recovery folders or private data. The profile names and paths are visible to
 anyone with access to your dotfiles repository.

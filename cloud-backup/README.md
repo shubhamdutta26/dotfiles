@@ -99,7 +99,7 @@ Status lists snapshots; it does not verify or restore their contents. Restore wr
 - Operation log: `~/.config/cloud-backup/operation.log`
 - Rclone credentials (usual location): `~/.config/rclone/rclone.conf`
 
-New configurations have retention disabled. When enabled, the policy keeps the latest 20 approved snapshots per repository. Older approved snapshots may be removed after the selected snapshots are copied and checked; local retention runs only after all clouds succeed. A partial backup is not copied or expired as a successful snapshot.
+New configurations have retention disabled. When enabled, the policy keeps the latest 20 approved snapshots per repository. Expiration starts only after all clouds pass replication checks. Each repository must still match its verified inventory. Local retention runs last. A later pruning failure cannot undo earlier pruning. A partial backup is not copied or expired as a successful snapshot.
 
 The script uses a Linux anonymous password file descriptor, private files and locks. It does not write a named plaintext password file or export the plaintext repository password to child environments. Passwords with surrounding whitespace are rejected to avoid silently changing them. Process memory remains accessible to a sufficiently privileged or compromised account.
 

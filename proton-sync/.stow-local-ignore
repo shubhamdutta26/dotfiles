@@ -1,0 +1,6 @@
+# Keep repository documentation out of the home directory.
+^/[^/]+\.md$
+\.git
+__pycache__
+.*\.pyc
+.+~

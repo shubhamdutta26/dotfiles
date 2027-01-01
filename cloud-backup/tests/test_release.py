@@ -225,7 +225,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(sum(cb.MANAGED in s["tags"] for s in runner.data[name]), cb.KEEP)
         self.assertEqual(sum(cb.PENDING in s["tags"] for s in runner.data["local"]), 1)
 
-    def test_failures_never_prune_local(self):
+    def test_replication_failures_never_prune_any_repository(self):
         for fail in ("identity", "backup", "copy", "check"):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 cfg = make_config(Path(directory))
@@ -234,7 +234,17 @@ class ReleaseTests(unittest.TestCase):
                     tool = cb.Backup(cfg, runner)
                     with self.assertRaises(cb.Error):
                         tool.sync(new_run=tool.make_snapshot())
-                self.assertFalse(any(c[:2] == ("local", "forget") for c in runner.calls))
+                self.assertFalse(any(c[1] == "forget" for c in runner.calls))
+
+    def test_changed_inventory_blocks_expiration(self):
+        cfg = make_config(self.root)
+        runner = MemoryRunner(cfg)
+        tool = cb.Backup(cfg, runner)
+        before = cb.approved(tool.snapshots("local"))
+        runner.data["local"].append(snapshot(100))
+        with self.assertRaisesRegex(cb.Error, "changed after verification"):
+            tool.retain("local", before[-1].run, before)
+        self.assertFalse(any(c[1] == "forget" for c in runner.calls))
 
     def test_local_permission_guard_cloud_still_available(self):
         cfg = make_config(self.root)
@@ -370,8 +380,8 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse(old.exists())
                 self.assertEqual(target.resolve(), package / ".local/bin/cloud-backup")
                 self.assertEqual((home / ".local/bin/other-script").resolve(), other)
-                for name in ("README.md", "migrate.py", "tests", ".gitignore"):
-                    self.assertFalse((home / name).exists(), name)
+                for name in ("README.md", "RCLONE-SETUP.md", "migrate.py", "tests", ".gitignore"):
+                    self.assertFalse(os.path.lexists(home / name), name)
 
     @unittest.skipUnless(shutil.which("restic"), "Restic not installed")
     def test_real_restic_four_independent_local_repositories(self):
