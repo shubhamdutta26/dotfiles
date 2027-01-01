@@ -17,5 +17,3 @@ The theme loader checks the shared nvim/colors directory under XDG_CONFIG_HOME
 archcrafted_nord.lua, then Neovim's built-in default. Use `:echo g:colors_name`
 to inspect the current scheme. Kanagawa and Rose Pine remain available
 for manual selection. A changed shared palette restores automatic selection.
-
-The experimental R helpers are in examples/qvim outside the runtime.

@@ -1,137 +1,34 @@
-# Personal dotfiles
+# ArchCrafted dotfiles
 
-Personal settings for ArchCrafted. See [migration notes](MIGRATION.md)
-before updating a checkout with active Stow links.
-
-## Package ownership
-
-| Package | Purpose | Installation |
-| --- | --- | --- |
-| nvim | Personal LazyVim settings | Default |
-| shell | Personal Bash functions | Default |
-| qvim | Standalone Quarto editor and launcher | Optional |
-| rstudio | RStudio preferences | Optional |
-| positron | Positron preferences | Optional |
-| bin | deck-export, zettlr-export, sync-writing-stats | Optional |
-| maintenance | arch-cleaner | Optional |
-| local-docs-sync | Local drive backup and restore | Optional |
-| cloud-backup | Restic cloud backups | Optional |
-| zettlr | Zettlr preferences and writing statistics | Manual |
-| zettui | Zettui configuration | Manual |
-| zettui-stats | Zettui statistics | Manual |
-| git | Private local configuration | Never tracked or stowed |
-
-ArchCrafted owns desktop configuration. Monitor examples are for reference.
-ArchCrafted generates `~/.XCompose`. Keep private shortcuts in `~/.XCompose.local` (mode 0600), run `xcompose-refresh`, then restart affected applications.
-Review utility dependencies and machine-specific paths before linking bin.
-
-### Never stow
-
-| Folder | Purpose |
-| --- | --- |
-| git | Private local Git configuration |
-| setup | Standalone environment installers |
-| examples | Reference configurations |
-| tests | Automated tests |
+Keep this checkout at `~/dotfiles` while its GNU Stow links are active.
+ArchCrafted manages the desktop. Install Stow with `sudo pacman -S --needed stow`.
 
 ## Install
 
-Run from `~/dotfiles`. Install GNU Stow with `sudo pacman -S --needed stow` if needed.
-The installer previews by default. It reports missing tools for selected packages
-without installing software or running any backup.
-
 ```bash
-./install.sh                    # preview nvim and shell
-./install.sh --apply            # link nvim and shell
-./install.sh bin qvim           # preview with two additional packages
-./install.sh --apply bin qvim   # link the same selection
+./install.sh                  # Preview nvim and shell
+./install.sh --apply          # Link nvim and shell
+./install.sh bin qvim         # Preview with extra packages
+./install.sh --apply bin qvim # Link the same selection
+./install.sh --help           # List all options
 ```
 
-Run `./install.sh --help` for package names. If only the original LazyVim
-starter files conflict, close Neovim and use `./install.sh --apply --migrate-starter`
-to back them up first. See [setup details](PORTABLE.md).
+The installer reports missing commands. It never installs software or runs backups.
+If only the original LazyVim starter files conflict, close Neovim and run
+`./install.sh --apply --migrate-starter` to back them up before linking.
 
-### Zettlr
+## Packages
 
-Close Zettlr and back up existing writing statistics.
+- `nvim`, `shell` — LazyVim settings and Bash functions, linked by default.
+- `qvim`, `positron`, `rstudio` — optional editors. Use `qvim slides.qmd --revealjs` for slides.
+- `bin` — PDF and EPUB exports and writing statistics sync. EPUB export needs `python-yaml` and `pandoc-cli`.
+- `maintenance` — preview with `arch-cleaner scan` before cleaning.
+- `local-docs-sync`, `cloud-backup` — optional backup commands. See the [cloud backup guide](cloud-backup/README.md).
 
-```bash
-stow -nv --no-folding -t "$HOME" zettlr
-stow -v --no-folding -t "$HOME" zettlr
-```
+Manage `zettlr`, `zettui` and `zettui-stats` manually. Close both writing apps
+and back up current statistics before linking or pulling changes. Preview a
+single package with `stow -nv --no-folding -t "$HOME" zettui`. Omit `-n` to apply.
 
-Apply only if the preview is clean.
-Never replace newer statistics with an older snapshot.
-
-## Scripts
-
-To link just one package, preview with
-`stow -nv --no-folding -t "$HOME" maintenance` and repeat without `-n`
-if the preview is clean. Substitute the desired package name.
-
-Run environment setup separately when needed. Review each script first.
-
-| Environment | Command |
-| --- | --- |
-| Anaconda | `bash setup/anaconda.sh` |
-| R packages | `Rscript setup/r.R` |
-| Rust | `bash setup/rust.sh` |
-
-## Qvim
-
-Stow qvim to install the editor configuration and its launcher together.
-Ensure `~/.local/bin` is on PATH. Qvim defaults to Typst.
-Use `qvim slides.qmd --revealjs` for slides. Both editor commands accept
-`--typst` and `--revealjs` before a literal `--`.
-
-Qvim follows Noctalia, then ArchCrafted Nord, then the built-in default.
-See the [Qvim guide](qvim/.config/qvim/README.md) for details.
-
-## Writing statistics
-
-Preserve the latest Zettlr statistics when updating the repository.
-Close Zettlr and back up live statistics before linking or pulling changes.
-
-Never replace newer statistics with an older repository snapshot.
-
-## Private configuration
-
-Keep Git identity, credentials, private shell aliases and SSH
-configuration locally. Never commit credentials or private keys.
-
-The git package is excluded from version control and must not be stowed.
-
-## Maintenance
-
-Review git status before updating.
-
-```bash
-git pull --ff-only
-```
-
-Linked files change immediately when the repository is updated.
-Do not move or delete a checkout while Stow links depend on it.
-
-Never stow every package indiscriminately.
-Review bin before linking the entire package.
-
-See PORTABLE.md and MIGRATION.md for additional instructions.
-
-## Maintenance and exports
-
-- Preview with `arch-cleaner scan`. The default selection covers the pacman
-  cache, thumbnails, fontconfig, Mesa shader caches and selected browser
-  caches. Add `--dev` for developer caches. Review `--aur` separately because
-  it can remove local build edits. Only `clean` with interactive confirmation
-  deletes files. Close applications and stop builds first.
-- Run `deck-export talk.html` for a PDF or add `--screenshot` for 4K PNGs.
-  Install Chromium and DeckTape. If DeckTape is absent, npx may download it.
-  Existing screenshot directories must be moved aside before another export.
-- Run `zettlr-export` for the configured folders or pass folders explicitly,
-  e.g. `zettlr-export --output-dir ~/Exports "My notes"`. Install python-yaml
-  and pandoc-cli. Choose an output directory outside the input folders.
-- Both exporters require `--force` to replace existing regular output files.
-  They stage conversions in a temporary directory. Each file is published
-  separately, so a filesystem error during publication may leave mixed versions.
-
-Run `python3 tests/test-utilities.py` for isolated checks.
+Run the optional environment installers in `setup/` separately. Keep `tests/`
+for regression checks and the LazyVim starter files used by the installer.
+Keep credentials, SSH settings and private shell aliases outside Git.
