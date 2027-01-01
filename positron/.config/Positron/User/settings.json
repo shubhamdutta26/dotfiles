@@ -1,18 +1,8 @@
 {
-    // Font configuration
+    // Fonts and editor layout
     "editor.fontFamily": "'Maple Mono NF', monospace",
     "editor.fontLigatures": true,
     "terminal.integrated.fontFamily": "Maple Mono NF",
-
-    // File associations
-    "files.associations": {
-        "**/.posit/ai/providers.json": "jsonc",
-        "**/.posit/ai/auth/data.json": "jsonc",
-        "**/.posit/assistant/settings.json": "jsonc",
-        "renv.lock": "json"
-    },
-
-    // Editor appearance
     "editor.lineNumbers": "relative",
     "editor.rulers": [
         80,
@@ -21,6 +11,14 @@
             "column": 120
         }
     ],
+
+    // File associations
+    "files.associations": {
+        "**/.posit/ai/providers.json": "jsonc",
+        "**/.posit/ai/auth/data.json": "jsonc",
+        "**/.posit/assistant/settings.json": "jsonc",
+        "renv.lock": "json"
+    },
 
     // R configuration
     "[r]": {
@@ -42,24 +40,20 @@
         ]
     },
 
-    // File watcher exclusions
+    // Keep generated Quarto files out of watches and search
     "files.watcherExclude": {
         "**/.quarto/**": true
     },
-
-    // Search exclusions
     "search.exclude": {
         "**/.quarto": true,
         "**/_freeze": true
     },
 
-    // Vim configuration
+    // Vim controls, including jj to leave Insert mode
     "vim.useSystemClipboard": true,
     "vim.hlsearch": true,
     "vim.incsearch": true,
     "vim.timeout": 500,
-
-    // Use jj to exit Insert mode
     "vim.insertModeKeyBindingsNonRecursive": [
         {
             "before": ["j", "j"],
