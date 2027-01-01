@@ -128,3 +128,22 @@ Never stow every package indiscriminately.
 Review bin before linking the entire package.
 
 See PORTABLE.md and MIGRATION.md for additional instructions.
+
+## Maintenance and exports
+
+- Preview with `arch-cleaner scan`. The default selection covers the pacman
+  cache, thumbnails, fontconfig, Mesa shader caches and selected browser
+  caches. Add `--dev` for developer caches. Review `--aur` separately because
+  it can remove local build edits. Only `clean` with interactive confirmation
+  deletes files. Close applications and stop builds first.
+- Run `deck-export talk.html` for a PDF or add `--screenshot` for 4K PNGs.
+  Install Chromium and DeckTape. If DeckTape is absent, npx may download it.
+  Existing screenshot directories must be moved aside before another export.
+- Run `zettlr-export` for the configured folders or pass folders explicitly,
+  e.g. `zettlr-export --output-dir ~/Exports "My notes"`. Install python-yaml
+  and pandoc-cli. Choose an output directory outside the input folders.
+- Both exporters require `--force` to replace existing regular output files.
+  They stage conversions in a temporary directory. Each file is published
+  separately, so a filesystem error during publication may leave mixed versions.
+
+Run `python3 tests/test-utilities.py` for isolated checks.

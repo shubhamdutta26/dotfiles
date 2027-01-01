@@ -1,91 +1,88 @@
 #!/usr/bin/env bash
-# Export Reveal.js HTML slides to PDF, optionally with 4K screenshots.
+# Export Reveal.js slides with Chromium's normal sandbox settings.
 set -euo pipefail
-
 usage() {
-  cat <<'EOF'
-Usage: deck-export [--screenshot] [file.html ...]
-
-Without file arguments, export all .html files in the current directory.
-By default, export PDFs only. Add --screenshot to also export 4K PNGs.
-
-Examples:
-  deck-export
-  deck-export --screenshot
-  deck-export talk.html
-  deck-export --screenshot "my talk.html"
-
-Outputs:
-  <name>.pdf                 PDF in the current directory
-  slides/<name>/             Screenshots for each presentation
-EOF
+    cat <<'HELP'
+Usage: deck-export [--screenshot] [--force] [--] [file.html ...]
+Defaults to all .html files here. Outputs go in the current directory.
+--screenshot  Include 4K PNGs under slides/<name>/.
+--force       Replace existing PDFs after conversion succeeds.
+              Move existing screenshot directories aside yourself first.
+Uses installed DeckTape first, then npx (which may download it).
+Set CHROMIUM_BIN to override the Chromium executable.
+HELP
 }
 
-screenshots=false
-html_files=()
-
-for arg in "$@"; do
-  case "$arg" in
-    --screenshot) screenshots=true ;;
-    -h|--help) usage; exit 0 ;;
-    -*) printf 'Unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
-    *) html_files+=("$arg") ;;
-  esac
+screenshots=0
+force=0
+files=()
+while (( $# )); do
+    case $1 in
+        --screenshot) screenshots=1 ;;
+        --force) force=1 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; files+=("$@"); break ;;
+        -*) usage >&2; exit 2 ;;
+        *) files+=("$1") ;;
+    esac
+    shift
+done
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+if (( ! ${#files[@]} )); then
+    shopt -s nullglob
+    files=(./*.html)
+fi
+(( ${#files[@]} )) || die 'No HTML files found.'
+declare -A seen=()
+for html in "${files[@]}"; do
+    [[ -f $html && $html == *.html ]] || die "Expected an HTML file: $html"
+    name=${html##*/}
+    name=${name%.html}
+    [[ -n $name && $name != . && $name != .. ]] || die "Invalid basename: $html"
+    [[ ! ${seen[$name]+found} ]] || die "Duplicate output name: $name"
+    seen["$name"]=1
+    pdf="./$name.pdf"
+    [[ ! -L $pdf && ( ! -e $pdf || ( -f $pdf && $force == 1 ) ) ]] ||
+        die "Output exists or is unsafe: $pdf (use --force for regular PDFs)"
+    if (( screenshots )); then
+        [[ ! -L slides && ( ! -e slides || -d slides ) &&
+           ! -e ./slides/$name && ! -L ./slides/$name ]] ||
+            die "Check screenshot destination: slides/$name"
+    fi
 done
 
-if (( ${#html_files[@]} == 0 )); then
-  shopt -s nullglob
-  html_files=(./*.html)
-  shopt -u nullglob
+chrome=$(command -v "${CHROMIUM_BIN:-chromium}") || die 'Chromium not found.'
+if command -v decktape >/dev/null; then
+    runner=(decktape)
+elif command -v npx >/dev/null; then
+    runner=(npx decktape)
+else
+    die 'Install DeckTape or provide a local installation through npx.'
 fi
-
-if (( ${#html_files[@]} == 0 )); then
-  echo 'No .html files found in the current directory.' >&2
-  exit 1
-fi
-
-if ! command -v npx >/dev/null 2>&1; then
-  echo 'Error: npx is not installed or not in PATH.' >&2
-  exit 1
-fi
-
-chrome=/usr/bin/chromium
-if [[ ! -x "$chrome" ]]; then
-  printf 'Error: Chromium not found at %s\n' "$chrome" >&2
-  exit 1
-fi
-
-for html in "${html_files[@]}"; do
-  if [[ ! -f "$html" || "$html" != *.html ]]; then
-    printf 'Error: not an existing HTML file: %s\n' "$html" >&2
-    exit 1
-  fi
-
-  name=$(basename -- "$html" .html)
-  pdf="./${name}.pdf"
-
-  args=(
-    reveal
-    "--chrome-path=$chrome"
-    --chrome-arg=--no-sandbox
-    --chrome-arg=--disable-setuid-sandbox
-  )
-
-  if [[ "$screenshots" == true ]]; then
-    screenshot_dir="./slides/$name"
-    mkdir -p -- "$screenshot_dir"
-    args+=(
-      --fragments
-      --screenshots
-      --screenshots-directory "$screenshot_dir"
-      --screenshots-size 3840x2160
-    )
-    printf 'Exporting %s -> %s and %s/\n' "$html" "$pdf" "$screenshot_dir"
-  else
+tmp=$(mktemp -d ./.deck-export.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+for html in "${files[@]}"; do
+    name=${html##*/}
+    name=${name%.html}
+    pdf="./$name.pdf"
+    args=(reveal "--chrome-path=$chrome")
+    if (( screenshots )); then
+        mkdir -p -- "$tmp/png" ./slides
+        args+=(--fragments --screenshots --screenshots-directory "$tmp/png" --screenshots-size 3840x2160)
+    fi
     printf 'Exporting %s -> %s\n' "$html" "$pdf"
-  fi
-
-  npx -y decktape "${args[@]}" "$html" "$pdf"
+    [[ $html != -* ]] || html="./$html"
+    "${runner[@]}" "${args[@]}" "$html" "$tmp/out.pdf"
+    [[ -s $tmp/out.pdf && $(head -c 5 "$tmp/out.pdf") == %PDF- ]] || die 'No valid PDF header.'
+    if (( screenshots )); then
+        compgen -G "$tmp/png/*.png" >/dev/null || die 'No screenshot PNGs produced.'
+        mv -nT -- "$tmp/png" "./slides/$name"
+        [[ ! -d $tmp/png ]] || die 'Screenshot directory already exists.'
+    fi
+    if (( force )); then
+        mv -fT -- "$tmp/out.pdf" "$pdf"
+    else
+        ln -T -- "$tmp/out.pdf" "$pdf"
+        rm -- "$tmp/out.pdf"
+    fi
 done
-
-echo 'Done.'

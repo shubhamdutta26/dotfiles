@@ -1,33 +1,27 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Merge selected Zettlr Markdown folders and build one EPUB with Pandoc.
 
 Requirements (Arch Linux): sudo pacman -S --needed python python-yaml pandoc-cli
-Run: python ~/build_zettlr_book.py
+Run: zettlr-export [--force] [--output-dir DIR] [FOLDER ...]
 Edit the SETTINGS section to choose directories and output details.
 """
 
+import argparse
 from pathlib import Path
+import tempfile
+import zipfile
 import re
 import subprocess
 import sys
 
-import yaml
 
 
 # ======================== SETTINGS: EDIT THESE ========================
-NOTES_DIRECTORIES = [
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Antibody",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Cell based assays",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Chromatography",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Developability",
-    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental concepts",
-    #Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Experimental protocols",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Developability",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Flow cytometry",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Library screen",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Readings",
-    Path.home() / "Documents" / "01_Personal" / "01_Personal-notes" / "Recipes",
-]
+NOTES_ROOT = Path.home() / "Documents" / "01_Personal" / "01_Personal-notes"
+NOTES_DIRECTORIES = [NOTES_ROOT / name for name in (
+    "Antibody", "Cell based assays", "Chromatography", "Developability",
+    "Flow cytometry", "Library screen", "Readings", "Recipes",
+)]
 
 OUTPUT_DIRECTORY = Path.home() / "Zettlr" / "Export"
 OUTPUT_BASENAME = "all-notes"   # -> all-notes.md and all-notes.epub
@@ -53,6 +47,16 @@ def read_note(path: Path) -> tuple[str, str]:
     )
     if end is None:
         raise ValueError(f"Unclosed YAML front matter: {path}")
+
+    try:
+        import yaml
+    except ModuleNotFoundError as exc:
+        if exc.name != "yaml":
+            raise
+        raise RuntimeError(
+            f"PyYAML is missing from {sys.executable}. "
+            "On Arch Linux run: sudo pacman -S --needed python-yaml"
+        ) from exc
 
     try:
         metadata = yaml.safe_load("\n".join(lines[1:end]))
@@ -114,21 +118,27 @@ def format_body(body: str, yaml_title: str) -> str:
 
 
 def build() -> None:
-    if not NOTES_DIRECTORIES:
-        raise ValueError("Add at least one directory to NOTES_DIRECTORIES.")
+    parser = argparse.ArgumentParser(description="Merge selected note folders into Markdown and EPUB.")
+    parser.add_argument("folders", nargs="*", type=Path, help="Defaults to the configured folders")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIRECTORY)
+    parser.add_argument("--force", action="store_true", help="Replace previous regular exports after conversion")
+    args = parser.parse_args()
     if not OUTPUT_BASENAME or Path(OUTPUT_BASENAME).name != OUTPUT_BASENAME:
         raise ValueError("OUTPUT_BASENAME must be a simple filename without folders.")
 
-    destination = OUTPUT_DIRECTORY.expanduser().resolve()
+    destination = args.output_dir.expanduser().resolve()
     merged_md = destination / f"{OUTPUT_BASENAME}.md"
     epub_file = destination / f"{OUTPUT_BASENAME}.epub"
 
     seen = set()
     chapters = []
-    for directory in NOTES_DIRECTORIES:
+    for directory in args.folders or NOTES_DIRECTORIES:
         root = Path(directory).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"Selected directory does not exist: {root}")
+
+        if destination == root or root in destination.parents:
+            raise ValueError("Choose an output directory outside the selected note folders.")
 
         paths = sorted(
             (p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".md"),
@@ -138,6 +148,8 @@ def build() -> None:
         notes = []
         for path in paths:
             canonical = path.resolve()
+            if not canonical.is_relative_to(root):
+                raise ValueError(f"Linked note outside selected folder: {path}")
             if canonical == merged_md or canonical in seen:
                 continue
             seen.add(canonical)
@@ -153,17 +165,36 @@ def build() -> None:
         raise ValueError("No Markdown notes found in the selected directories.")
 
     destination.mkdir(parents=True, exist_ok=True)
-    with merged_md.open("w", encoding="utf-8") as out:
-        for chapter, notes in chapters:
-            out.write(f"# {chapter}\n\n")
-            print(f"Chapter: {chapter} ({len(notes)} notes)")
-            for title, body in notes:
-                out.write(f"## {title}\n\n")
-                if body:
-                    out.write(f"{body}\n\n")
+    for output in (merged_md, epub_file):
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError(f"Unsafe output: {output}")
+        if output.exists() and not args.force:
+            raise ValueError(f"Output exists: {output}. Use --force to replace previous exports.")
 
-    print(f"\nMerged {sum(len(notes) for _, notes in chapters)} notes into {merged_md}")
+    with tempfile.TemporaryDirectory(dir=destination, prefix=".zettlr-export-") as tmp:
+        draft = Path(tmp) / merged_md.name
+        book = Path(tmp) / epub_file.name
+        with draft.open("w", encoding="utf-8") as out:
+            for chapter, notes in chapters:
+                out.write(f"# {chapter}\n\n")
+                print(f"Chapter: {chapter} ({len(notes)} notes)")
+                for title, body in notes:
+                    out.write(f"## {title}\n\n")
+                    if body:
+                        out.write(f"{body}\n\n")
+        convert(draft, book)
+        if not zipfile.is_zipfile(book):
+            raise RuntimeError("Pandoc did not produce an EPUB archive.")
+        for staged, target in ((draft, merged_md), (book, epub_file)):
+            if args.force:
+                staged.replace(target)
+            else:
+                target.hardlink_to(staged)
+    print(f"Merged {sum(len(notes) for _, notes in chapters)} notes into {merged_md}")
+    print(f"EPUB created: {epub_file}")
 
+
+def convert(merged_md: Path, epub_file: Path) -> None:
     command = [
         "pandoc", str(merged_md),
         "--from=markdown-yaml_metadata_block",
@@ -183,11 +214,7 @@ def build() -> None:
     except FileNotFoundError as exc:
         raise RuntimeError("Pandoc was not found. Install it: sudo pacman -S pandoc-cli") from exc
     except subprocess.CalledProcessError as exc:
-        raise RuntimeError(
-            f"EPUB conversion failed, but the merged Markdown is saved at {merged_md}"
-        ) from exc
-
-    print(f"EPUB created: {epub_file}")
+        raise RuntimeError("EPUB conversion failed. Existing outputs were left unchanged.") from exc
 
 
 if __name__ == "__main__":
