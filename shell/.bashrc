@@ -84,3 +84,5 @@ fi
 unset __conda_setup
 # <<< conda initialize <<<
 
+
+[[ ! -r "$HOME/.config/bash/archcrafted.sh" ]] || source "$HOME/.config/bash/archcrafted.sh"
